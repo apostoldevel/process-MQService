@@ -5,6 +5,7 @@
 #include <iostream>
 #include <future>
 #include <optional>
+#include <utility>
 using namespace apostol;
 using namespace apostol::mqservice;
 
@@ -59,6 +60,7 @@ using Index = std::pair<std::string, Serial>;
 struct Probe {
     int accepts = 0;
     std::string fail;
+    bool rollback_once = false;
     std::function<void(Json &)> alter;
     void hit(const std::string &point) const
     {
@@ -67,6 +69,7 @@ struct Probe {
     }
 };
 struct State {
+    bool operator==(const State &) const = default;
     std::shared_ptr<Probe> probe = std::make_shared<Probe>();
     std::map<Index, Json> current;
     std::string node, fingerprint;
@@ -94,6 +97,7 @@ struct State {
     }
     Json wire_queue(std::string c, Serial after, unsigned batch) const
     {
+        probe->hit("queue");
         Json a = list();
         for (auto &[k, m] : messages)
             if (k.first == c && k.second > after && a.size() < batch)
@@ -154,6 +158,7 @@ struct State {
     }
     Json wire_pending(std::string c, unsigned batch) const
     {
+        probe->hit("pending");
         Json a = list();
         for (auto &[k, r] : pending)
             if (k.first == c && a.size() < batch)
@@ -185,12 +190,19 @@ struct State {
     }
 };
 struct Store : State {
-    std::mutex lock;
+    mutable std::mutex lock;
+    Serial now() const
+    {
+        std::lock_guard guard(lock);
+        return State::now();
+    }
     template <class F> auto transaction(F f)
     {
         std::lock_guard guard(lock);
         State copy = *this;
         auto commit = [&] {
+            if (std::exchange(probe->rollback_once, false))
+                throw std::runtime_error("rollback");
             probe->hit("commit");
             static_cast<State &>(*this) = std::move(copy);
         };
@@ -380,6 +392,11 @@ void sessions(std::string dir, const char *fixtures)
     auto lane = [&](std::string c, Json q) { return post(path + "/lanes/" + c, q); };
     edge.lanes.at("up").published = 3;
     edge.messages[{"up", 3}] = message("up", 3, "unknown");
+    for (auto channel : {"up", "down"}) {
+        edge.probe->fail = channel == std::string("up") ? "queue" : "pending";
+        rejects([&] { next_batch(edge, ek, channel); }, 500, "exchange");
+    }
+    edge.probe->fail.clear();
     auto up = next_batch(edge, ek, "up");
     assert(up.at("messages").size() == 2);
     assert(next_batch(edge, rotated, "up") == up);
@@ -453,6 +470,19 @@ void sessions(std::string dir, const char *fixtures)
            !hub.first.contains({"up", 1}) && !hub.cache.contains({"edge", req.key}));
     hub.probe->fail.clear();
     assert(!edge.lanes.at("up").sent && !hub.lanes.at("up").received);
+    for (int missing : {0, 1, 2}) {
+        Store damaged;
+        static_cast<State &>(damaged) = hub;
+        if (missing == 0)
+            damaged.session.counts.erase("up");
+        else if (missing == 1)
+            damaged.lanes.erase("up");
+        else
+            damaged.session.bounds.erase("up");
+        State before = damaged;
+        problem_is(handle(damaged, hk, lookup, req), 500, "exchange");
+        assert(damaged == before);
+    }
     auto concurrent = std::async(std::launch::async, call, req);
     auto lost = call(req);
     assert(concurrent.get().wire_bytes == lost.wire_bytes);
@@ -480,7 +510,21 @@ void sessions(std::string dir, const char *fixtures)
     auto replay = handle(restarted, hk, lookup, repacked);
     assert(replay.status == lost.status && replay.json() == lost.json() &&
            restarted.session.counts == hub.session.counts && restarted.probe->accepts == 0);
-    assert(replay.charge() == lost.charge());
+    assert(replay.charge() == lost.charge() && replay.body == lost.body);
+    auto corrupt = [&](auto change) {
+        Store damaged;
+        static_cast<State &>(damaged) = restarted;
+        change(damaged.cache.at({"edge", req.key}));
+        State before = damaged;
+        problem_is(handle(damaged, hk, lookup, repacked), 500, "exchange");
+        assert(damaged == before && !damaged.probe->accepts);
+    };
+    corrupt([](auto &e) { e.path.clear(); });
+    corrupt([](auto &e) { e.digest.clear(); });
+    corrupt([](auto &e) { e.compressed.clear(); });
+    corrupt([](auto &e) { e.compressed.pop_back(); });
+    corrupt([](auto &e) { e.compressed = gzip("{}"); });
+    corrupt([](auto &e) { e.wire_bytes = max_integer + 1; });
     restarted.cache.at({"edge", req.key}).wire_bytes = 0;
     problem_is(handle(restarted, hk, lookup, req), 500, "exchange");
     restarted.cache.at({"edge", req.key}).wire_bytes = lost.charge();
@@ -489,6 +533,15 @@ void sessions(std::string dir, const char *fixtures)
     auto limited = lane("up", tight);
     auto original = handle(restarted, hk, lookup, limited);
     assert(original.status == 200 && original.body.size() == lost.body.size());
+    Store bounded;
+    static_cast<State &>(bounded) = edge;
+    finish(bounded, ek, limited, original);
+    State completed = bounded;
+    auto oversized = original;
+    extend(oversized.body);
+    assert(oversized.json() == original.json() && oversized.body.size() > original.body.size());
+    rejects([&] { finish(bounded, ek, limited, oversized); });
+    assert(bounded == completed);
     auto alternate = gzip(original.json().dump(4));
     assert(alternate.size() > original.body.size());
     auto totals = restarted.session.counts;
@@ -537,6 +590,14 @@ void sessions(std::string dir, const char *fixtures)
     finish(edge, ek, pull, reply);
     assert(edge.lanes.at("down").received == 1 && edge.pending.size() == 1 && !hub.lanes.at("down").sent);
     auto ack = lane("down", next_batch(edge, ek, "down"));
+    for (auto name : {"serial", "payload"}) {
+        Store damaged;
+        static_cast<State &>(damaged) = hub;
+        damaged.messages.at({"down", 1}).erase(name);
+        State before = damaged;
+        problem_is(handle(damaged, hk, lookup, ack), 500, "exchange");
+        assert(damaged == before);
+    }
     assert(call(ack).status == 200 && hub.lanes.at("down").sent == 1 && edge.pending.size() == 1);
     auto previous = path;
     path = connect();
@@ -550,7 +611,60 @@ void sessions(std::string dir, const char *fixtures)
     assert(edge.session.counts.at("down").first == 0 &&
            edge.session.counts.at("down").second == confirmation.charge() && confirmation.charge() > 0);
     auto send = lane("up", next_batch(edge, rotated, "up"));
+    State prior = hub;
     auto initial = call(send);
+    Store expired;
+    static_cast<State &>(expired) = prior;
+    expired.probe = std::make_shared<Probe>();
+    expired.cache[{"edge", send.key}] = {root, "old", 201, {}, expired.now(), 0, {}};
+    expired.probe->rollback_once = true;
+    auto replace = [&] { return handle(expired, hk, lookup, send); };
+    auto waiter = std::async(std::launch::async, replace);
+    auto first_reply = replace(), second_reply = waiter.get();
+    if (first_reply.status == 200)
+        std::swap(first_reply, second_reply);
+    problem_is(first_reply, 500, "exchange");
+    assert(second_reply.status == 200 && second_reply.body == initial.body);
+    assert(expired.cache == hub.cache && expired.session == hub.session && expired.first == hub.first);
+    assert(replace().body == initial.body && expired.probe->accepts == 2);
+    auto maximum = initial;
+    maximum.wire_bytes = {"9007199254740991"};
+    assert(maximum.charge() == max_integer);
+    maximum.wire_bytes = {"9007199254740992"};
+    rejects([&] { maximum.charge(); });
+    constexpr Serial max_messages = std::numeric_limits<int>::max();
+    for (int excess : {0, 1, 2}) {
+        Store remote, local;
+        static_cast<State &>(remote) = prior;
+        static_cast<State &>(local) = edge;
+        local.session.counts.at("up") = remote.session.counts.at("up") =
+            {max_messages - 1 + (excess == 1), max_integer - initial.charge() + (excess == 2)};
+        State before_remote = remote, before_local = local;
+        auto response = handle(remote, hk, lookup, send);
+        if (excess) {
+            problem_is(response, 500, "exchange");
+            rejects([&] { finish(local, rotated, send, initial); }, 500, "exchange");
+            assert(remote == before_remote && local == before_local);
+            continue;
+        }
+        finish(local, rotated, send, response);
+        assert(local.session.counts == remote.session.counts);
+        assert(local.session.counts.at("up") == std::pair(max_messages, max_integer));
+        auto close_request = closing(local.session, "ok");
+        for (auto name : {"messages", "bytes"}) {
+            auto wrong = close_request;
+            for (auto &row : wrong["lanes"])
+                if (row["channel"] == "up")
+                    row[name] = cursor(row[name]) + 1;
+            State before = remote;
+            problem_is(handle(remote, hk, lookup, post(path + "/close", wrong)), 400, "ERR-400-183");
+            assert(remote == before);
+        }
+        auto closed = handle(remote, hk, lookup, post(path + "/close", close_request));
+        assert(closed.status == 200 && remote.session.closed);
+        complete(local.session, close_request, closed);
+        assert(local.session.closed);
+    }
     auto altered = send;
     extend(altered.body);
     auto restored = call(altered);
@@ -583,6 +697,14 @@ void sessions(std::string dir, const char *fixtures)
     finish(edge, rotated, send, restored);
     parallel.get();
     assert(edge.session.counts == hub.session.counts);
+    for (auto name : {"session", "channel", "path", "digest", "response", "wire_bytes"}) {
+        Store changed_marker;
+        static_cast<State &>(changed_marker) = edge;
+        changed_marker.finished.at({"hub", send.key})[name] = "changed";
+        State before = changed_marker;
+        rejects([&] { finish(changed_marker, rotated, send, initial); }, 400, "ERR-400-182");
+        assert(changed_marker == before);
+    }
     auto mismatch = initial;
     mismatch.wire_bytes = {"1"};
     rejects([&] { finish(edge, rotated, send, mismatch); }, 400, "ERR-400-182");
@@ -607,10 +729,21 @@ void sessions(std::string dir, const char *fixtures)
     assert(edge.session.closed);
     Store recovered;
     static_cast<State &>(recovered) = edge;
+    auto fresh = send;
+    fresh.key = uid(++i);
+    State closed_state = recovered;
+    assert(recovered.now() < recovered.session.expires);
+    rejects([&] { finish(recovered, rotated, fresh, initial); }, 400, "ERR-400-181");
+    assert(recovered == closed_state);
     recovered.clock = recovered.session.expires;
+    closed_state = recovered;
     finish(recovered, rotated, altered, longer);
-    assert(recovered.session.counts == hub.session.counts && recovered.results == edge.results);
+    assert(recovered == closed_state);
     path = connect();
+    State reopened = edge;
+    assert(edge.session.id != recovered.session.id);
+    finish(edge, rotated, send, initial);
+    assert(edge == reopened);
     hub.clock = edge.clock = hub.session.expires;
     rejects([&] { next_batch(edge, ek, "up"); });
     problem_is(call(post(path + "/close", closing(edge.session, "partial"))), 400, "ERR-400-181");

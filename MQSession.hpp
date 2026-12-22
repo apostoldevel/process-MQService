@@ -24,11 +24,13 @@ inline std::string utc(Serial time)
     return buf;
 }
 struct Lane {
+    bool operator==(const Lane &) const = default;
     std::string source, target, link;
     Serial published = 0, sent = 0, received = 0;
     unsigned batch = 32, timeout = 60;
 };
 struct Session {
+    bool operator==(const Session &) const = default;
     std::string id, peer;
     Serial expires = 0;
     bool closed = false;
@@ -43,6 +45,7 @@ struct Session {
     }
 };
 struct CacheEntry {
+    bool operator==(const CacheEntry &) const = default;
     std::string path, digest;
     int status;
     Json body;
@@ -88,6 +91,16 @@ inline void check_session(const Session &s, const Json &q, const std::string &pe
     require(!s.id.empty(), 400, "ERR-400-181");
     require(s.peer == peer, 403, "ERR-403-189");
     require(!s.closed && now < s.expires && s.id == field(q, "session"), 400, "ERR-400-181");
+}
+// A channel outside the negotiated set is a protocol error. Missing
+// state for a negotiated channel is a storage error.
+template <class Tx> Lane &session_lane(Tx &tx, const std::string &channel)
+{
+    auto &s = tx.session;
+    require(s.bounds.contains(channel) == s.counts.contains(channel), 500, "exchange");
+    require(s.bounds.contains(channel));
+    require(tx.lanes.contains(channel), 500, "exchange");
+    return tx.lanes.at(channel);
 }
 inline void check_result(const Json &result, const Json &m)
 {
@@ -226,8 +239,8 @@ Json accept_message(Tx &tx, const std::string &channel, const Json &message, Ser
 template <class Tx> Json exchange(Tx &tx, const Credentials &keys, const Json &q, std::string &packed)
 {
     auto c = field(q, "channel");
+    auto &l = session_lane(tx, c);
     auto bound = tx.session.bounds.at(c);
-    auto &l = tx.lanes.at(c);
     bool up = l.target == tx.node;
     auto &messages = array(q, "messages");
     auto &confirm = q.at("confirm");
@@ -243,7 +256,12 @@ template <class Tx> Json exchange(Tx &tx, const Credentials &keys, const Json &q
         for (auto &r : results) {
             auto n = cursor(r.at("serial"));
             require(n && n <= bound && (serials.empty() || cursor(serials.back()) < n));
-            check_result(r, storage([&] { return tx.message(c, n); }));
+            auto message = storage([&] {
+                auto m = tx.message(c, n);
+                require(cursor(m.at("serial")) == n && m.at("payload").is_object());
+                return m;
+            });
+            check_result(r, message);
             storage([&] { tx.save_result(c, n, r); });
             serials.push_back(n);
         }
@@ -280,10 +298,15 @@ template <class Tx> Json close(Tx &tx, const Json &q)
     auto &s = tx.session;
     auto result = field(q, "result");
     require(result == "ok" || result == "partial" || result == "failed");
+    require(!s.bounds.empty() && s.bounds.size() == s.counts.size(), 500, "exchange");
+    for (const auto &item : s.bounds)
+        session_lane(tx, item.first);
     auto counts = s.counts;
     for (auto &row : array(q, "lanes")) {
         auto c = field(row, "channel");
-        require(counts.at(c) == std::pair{cursor(row.at("messages")), cursor(row.at("bytes"))});
+        auto messages = cursor(row.at("messages"));
+        require(messages <= std::numeric_limits<int>::max() && counts.contains(c) &&
+                counts.at(c) == std::pair{messages, cursor(row.at("bytes"))});
         counts.erase(c);
     }
     require(counts.empty());
@@ -333,6 +356,9 @@ Response handle(Store &store, const Credentials &keys, Lookup lookup, const Requ
             auto locked_at = storage([&] { return tx.now(); });
             if (old != cache.end() && old->second.expires > locked_at) {
                 auto &entry = old->second;
+                require(entry.path.starts_with(root) && entry.digest.size() == 64 &&
+                        entry.digest.find_first_not_of("0123456789abcdef") == std::string::npos,
+                        500, "exchange");
                 require(entry.path == req.path && entry.digest == digest, 400, "ERR-400-182");
                 // Trust can change during the retention period.
                 auto recheck = [&](const Json &obj) {
@@ -348,9 +374,12 @@ Response handle(Store &store, const Credentials &keys, Lookup lookup, const Requ
                     require(entry.status == (req.path == root ? 201 : 200) && entry.body.at("v") == "0.4");
                     Response res{entry.status, lane ? entry.compressed : gzip(entry.body.dump())};
                     if (lane) {
-                        require(entry.wire_bytes > 0 && res.json() == entry.body &&
+                        require(entry.wire_bytes > 0 && entry.wire_bytes <= max_integer &&
+                                res.json() == entry.body &&
                                 res.body.size() <= static_cast<size_t>(cursor(q.at("max_bytes"))));
                         res.wire_bytes.push_back(std::to_string(entry.wire_bytes));
+                    } else {
+                        require(entry.wire_bytes == 0 && entry.compressed.empty());
                     }
                     return res;
                 });
@@ -447,20 +476,24 @@ Json next_batch(Tx &tx, const Credentials &keys, const std::string &channel, siz
 {
     auto &s = tx.session;
     require(!s.closed && storage([&] { return tx.now(); }) < s.expires);
+    auto &l = session_lane(tx, channel);
     auto bound = s.bounds.at(channel);
-    auto &l = tx.lanes.at(channel);
     bool up = l.source == tx.node;
     Json q = {{"v", "0.4"},
               {"session", s.id},
               {"channel", channel},
               {"target", l.target},
               {"floor", nullptr},
-              {"messages", up ? queue(tx, keys, channel, bound) : list()},
+              {"messages", up ? storage([&] { return queue(tx, keys, channel, bound); }) : list()},
               {"max_bytes", max_bytes},
               {"confirm",
                {{"received", up ? 0 : l.received},
                 {"floor", "none"},
-                {"results", up ? list() : tx.wire_pending(channel, l.batch)}}}};
+                {"results", up ? list() : storage([&] {
+                    auto pending = tx.wire_pending(channel, l.batch);
+                    require(pending.is_array() && pending.size() <= l.batch);
+                    return pending;
+                })}}}};
     fit_batch(q, up ? q.at("messages") : q.at("confirm").at("results"), limit);
     return q;
 } catch (Refusal r) {
@@ -474,6 +507,7 @@ void apply_response(Tx &tx, const Credentials &keys, const Request &request, con
     require(response.status == 200 && response.content_type == "application/json");
     auto bytes = inflate_one(request.body);
     auto q = parse_wire(bytes), body = response.json();
+    require(static_cast<Serial>(response.body.size()) <= cursor(q.at("max_bytes")));
     auto charge = response.charge();
     auto c = field(q, "channel");
     auto &s = tx.session;
@@ -489,9 +523,8 @@ void apply_response(Tx &tx, const Credentials &keys, const Request &request, con
     }
     check_session(s, q, s.peer, storage([&] { return tx.now(); }));
     require(request.path == root + std::string("/") + s.id + "/lanes/" + c);
-    require(static_cast<Serial>(response.body.size()) <= cursor(q.at("max_bytes")));
+    auto &l = session_lane(tx, c);
     auto bound = s.bounds.at(c);
-    auto &l = tx.lanes.at(c);
     bool up = l.source == tx.node;
     require(body.at("v") == "0.4" && body.at("channel") == c && body.at("target") == l.target &&
             body.at("floor") == nullptr);

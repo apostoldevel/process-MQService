@@ -159,7 +159,7 @@ struct Response {
         long long n = 0;
         auto end = v.data() + v.size();
         auto [ptr, ec] = std::from_chars(v.data(), end, n);
-        require(ec == std::errc{} && ptr == end && n > 0);
+        require(ec == std::errc{} && ptr == end && n > 0 && n <= max_integer);
         return n;
     }
     Json json() const
