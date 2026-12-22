@@ -13,6 +13,7 @@ int main(int argc, char **argv)
     assert(app.module_config("MQService"));
     EventLoop loop;
     MQService process;
+    app.set_worker_loop(loop);
     if (app.module_config("MQService")->at("enable") == false) {
         assert(mq_role(app) == MQRole::disabled);
         register_mq_worker(app);
@@ -44,6 +45,16 @@ int main(int argc, char **argv)
     };
     refusal("MQService: missing canonicalizer");
     set_mq_canonicalizer([](const mqservice::Json &v) { return v.dump(); });
-    refusal("MQService: no transaction adapter registered");
+    auto role = mq_role(app);
+    auto before = app.module_manager().count();
+    register_mq_worker(app);
+    assert(app.module_manager().count() == before + (role == MQRole::hub));
+    if (role == MQRole::hub) {
+        auto hub = app.module_manager().module(before);
+        try {
+            hub->on_start();
+            assert(false);
+        } catch (const std::runtime_error &) {}
+    }
     std::cout << "enabled startup refusal passed\n";
 }

@@ -4,6 +4,9 @@
 #include "MQService/OwnPool.hpp"
 
 #include "apostol/application.hpp"
+#if defined(WITH_SSL) && defined(WITH_CURL)
+#include "MQHub.hpp"
+#endif
 
 #include <fmt/format.h>
 #include <nlohmann/json.hpp>
@@ -15,25 +18,32 @@
 namespace apostol
 {
 
-#ifdef WITH_SSL
+static std::string exchange_address(Application &app)
+{
+    const auto &st = app.settings();
+    return mqservice::own_conninfo(st.pg_conninfo_helper,app.config().json().at("postgres").at("exchange"),
+                                    "postgres.exchange",{st.pg_conninfo_worker,st.pg_conninfo_kernel});
+}
+
 MQRole mq_role(Application& app)
 {
     const auto* cfg = app.module_config("MQService");
+#if !defined(WITH_SSL) || !defined(WITH_CURL)
+    if (cfg && cfg->value("enable",false) && cfg->contains("role"))
+        throw std::runtime_error("MQService: role requires WITH_SSL and WITH_CURL");
+#endif
     const auto role = cfg ? mqservice::profile(*cfg) : MQRole::disabled;
-    if (role != MQRole::disabled) {
-        const auto& st = app.settings();
-        mqservice::own_conninfo(st.pg_conninfo_helper, app.config().json().at("postgres").at("exchange"),
-                                "postgres.exchange", {st.pg_conninfo_worker, st.pg_conninfo_kernel});
-    }
+    if (role != MQRole::disabled) exchange_address(app);
     return role;
 }
 
 void register_mq_worker(Application& app)
 {
-    if (mq_role(app) != MQRole::disabled)
-        throw std::runtime_error("MQService: no transaction adapter registered");
-}
+    if (mq_role(app) != MQRole::hub) return;
+#if defined(WITH_SSL) && defined(WITH_CURL)
+    app.module_manager().add_module(std::make_unique<mqservice::Hub>(app,exchange_address(app)));
 #endif
+}
 
 // ─── mode helpers ────────────────────────────────────────────────────────────
 
@@ -59,13 +69,8 @@ bool MQService::parse_mode(std::string_view s, Mode& out) noexcept
 
 void MQService::on_start(EventLoop& loop, Application& app)
 {
-#ifdef WITH_SSL
-    // A role-specific profile requires the transaction adapter. Keep the
-    // existing command-only process available to legacy profiles.
-    if (const auto* cfg = app.module_config("MQService"); cfg && cfg->contains("role")
-        && mq_role(app) != MQRole::disabled)
-        throw std::runtime_error("MQService: no transaction adapter registered");
-#endif
+    if (mq_role(app) != MQRole::disabled)
+        throw std::runtime_error("MQService: expected a command-only process");
     logger_ = &app.logger();
     loop_   = &loop;
 
