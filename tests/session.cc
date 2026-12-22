@@ -7,28 +7,35 @@
 using namespace apostol;
 using namespace apostol::mqservice;
 
-template <class F> void rejects(F f)
+template <class F> void rejects(F f, int status = 400, std::string code = "ERR-400-183")
 {
     try {
         f();
-    } catch (const std::exception &) {
+    } catch (const Error &e) {
+        assert(e.status == status && e.what() == code);
         return;
     }
     assert(false);
 }
 
+void problem_is(const Response &reply, int status, const std::string &code)
+{
+    auto body = reply.json();
+    assert(reply.status == status && reply.content_type == "application/problem+json" &&
+           body.at("status") == status && body.at("code") == code);
+}
 void wire_tests()
 {
     assert(profile(Json::object()) == MQRole::disabled);
     assert(profile({{"enable", false}, {"role", "edge"}}) == MQRole::disabled);
-    rejects([] { profile({{"enable", true}, {"role", "hub"}}); });
+    rejects([] { profile({{"enable", true}, {"role", "invalid"}}); });
     rejects([] { parse_wire(R"({"a":[{"b":1,"\u0062":2}]})"); });
     Json large = {{"messages", {std::string(limit / 2, 'x'), std::string(limit / 2, 'y')}}};
     fit_batch(large, large.at("messages"), limit);
     assert(large.at("messages").size() == 1);
     auto z = gzip("hello");
     assert(inflate_one(z, 5) == "hello");
-    rejects([&] { inflate_one(z, 4); });
+    rejects([&] { inflate_one(z, 4); }, 413, "size");
     rejects([&] { inflate_one(z + z, 10); });
     rejects([&] { inflate_one(z.substr(1), 10); });
 }
@@ -46,10 +53,22 @@ std::string uid(int i)
     return buf;
 }
 using Index = std::pair<std::string, Serial>;
+struct Probe {
+    int accepts = 0;
+    std::string fail;
+    void hit(const std::string &point) const
+    {
+        if (fail == point)
+            throw std::runtime_error("private diagnostic");
+    }
+};
 struct State {
+    std::shared_ptr<Probe> probe = std::make_shared<Probe>();
+    std::map<Index, Json> current;
     std::string node, fingerprint;
     Serial clock = 1700000000;
     int sequence = 0;
+    bool is_edge = false;
     Session session;
     std::map<std::string, Lane> lanes;
     std::map<std::pair<std::string, std::string>, CacheEntry> cache;
@@ -60,10 +79,12 @@ struct State {
     std::string uuid() { return uid(++sequence); }
     std::string wire_peer(const Identity &id) const
     {
-        return id.fingerprint == fingerprint && id.subject == "session" ? "edge" : "";
+        return id.fingerprint == fingerprint && id.subject == "session" && id.audience == "client" &&
+                       id.issuer == "issuer" ? "edge" : "";
     }
     std::string wire_cert(const std::string &peer, const std::string &kid) const
     {
+        require(certs.contains({peer, kid}));
         return certs.at({peer, kid});
     }
     Json wire_queue(std::string c, Serial after, unsigned batch) const
@@ -86,9 +107,16 @@ struct State {
     {
         auto n = cursor(m.at("serial"));
         Index key{c, n};
+        ++probe->accepts;
+        auto receipt = [&] {
+            Serial received = 0;
+            while (first.contains({c, received + 1}))
+                ++received;
+            return Json{{"result", first.at(key)}, {"received", received}};
+        };
         if (first.contains(key)) {
             require(messages.at(key) == m);
-            return first.at(key);
+            return receipt();
         }
         messages[key] = m;
         bool parked = m.at("type") == "unknown";
@@ -101,13 +129,19 @@ struct State {
             r["code"] = "ERR-400-188";
             r["detail"] = "Unknown type";
         }
-        first[key] = r;
-        if (node == "edge")
+        if (m.at("type") == "dependent" && !first.contains({c, n - 1})) {
+            r["state"] = "waiting_predecessor";
+            r["code"] = "waiting";
+            r["detail"] = "Missing predecessor";
+        }
+        first[key] = current[key] = r;
+        Index successor{c, n + 1};
+        if (current.contains(successor) && current.at(successor).at("state") == "waiting_predecessor")
+            current[successor].update(Json{{"state", "applied"}, {"code", nullptr}, {"detail", nullptr}});
+        if (is_edge)
             pending[key] = r;
-        auto &received = lanes.at(c).received;
-        while (first.contains({c, received + 1}))
-            ++received;
-        return r;
+        probe->hit("accept");
+        return receipt();
     }
     Json wire_pending(std::string c, unsigned batch) const
     {
@@ -121,6 +155,7 @@ struct State {
     {
         auto [it, added] = results.emplace(Index{c, n}, r);
         require(added || it->second == r);
+        probe->hit("save");
     }
     bool results_complete(std::string c, Serial n) const
     {
@@ -129,20 +164,47 @@ struct State {
                 return false;
         return true;
     }
-    void ack_result(std::string c, Serial n) { pending.erase({c, n}); }
+    void ack_result(std::string c, Serial n) { pending.erase({c, n}); probe->hit("ack"); }
     bool mark_finished(std::string k) { return finished.insert(k).second; }
 };
 struct Store : State {
     std::mutex lock;
-    template <class F> Response transaction(F f)
+    template <class F> auto transaction(F f)
     {
         std::lock_guard guard(lock);
         State copy = *this;
-        auto reply = f(copy);
-        static_cast<State &>(*this) = std::move(copy);
-        return reply;
+        auto commit = [&] {
+            probe->hit("commit");
+            static_cast<State &>(*this) = std::move(copy);
+        };
+        if constexpr (std::is_void_v<decltype(f(copy))>) {
+            f(copy);
+            commit();
+        } else {
+            auto reply = f(copy);
+            commit();
+            return reply;
+        }
     }
 };
+void rollback(Store &store, const Credentials &keys, const Request &req, const Response &reply,
+              std::string point)
+{
+    State before = store;
+    store.probe->fail = point;
+    try {
+        finish(store, keys, req, reply);
+        assert(false);
+    } catch (const std::runtime_error &e) {
+        assert(std::string(e.what()) == "private diagnostic");
+    }
+    store.probe->fail.clear();
+    assert(store.first == before.first && store.messages == before.messages && store.current == before.current &&
+           store.results == before.results && store.pending == before.pending && store.finished == before.finished &&
+           store.session.counts == before.session.counts);
+    for (auto &[c, l] : before.lanes)
+        assert(l.sent == store.lanes.at(c).sent && l.received == store.lanes.at(c).received);
+}
 Json message(std::string c, Serial n, std::string type = "event")
 {
     return {{"source", c == "up" ? "edge" : "hub"},
@@ -165,7 +227,57 @@ std::string jwt(const Provider &p, Serial exp)
                 reinterpret_cast<const unsigned char *>(bytes.data()), bytes.size(), buf, nullptr));
     return bytes + "." + b64({reinterpret_cast<char *>(buf), 32});
 }
-void sessions(std::string dir)
+#ifdef TEST_CANONICALIZER
+void controls(const Json &fixtures, const Credentials &ek, const Credentials &hk, const State &trusted)
+{
+    Store local, remote;
+    // Verify a signature against fixed bytes without calling the signing
+    // implementation's serializer or its signature verification helper.
+    const auto probe = Json::parse(R"({"source":"edge","n":1e-6,"signature":null,"z":-0.0})");
+    const std::string bytes = R"({"n":0.000001,"source":"edge","z":0})";
+    auto signature = Json::parse(ek.sign(probe));
+    auto sig = decode(field(signature, "sig"));
+    auto cert = certificate(trusted.wire_cert("edge", field(signature, "kid")));
+    auto ctx = owned<EVP_MD_CTX_free>(EVP_MD_CTX_new());
+    assert(EVP_DigestVerifyInit(ctx.get(), nullptr, nullptr, nullptr, X509_get0_pubkey(cert.get())) == 1);
+    assert(EVP_DigestVerify(ctx.get(), reinterpret_cast<const unsigned char *>(sig.data()), sig.size(),
+                            reinterpret_cast<const unsigned char *>(bytes.data()), bytes.size()) == 1);
+
+    auto up = fixtures.at(0), down = fixtures.at(1);
+    local.is_edge = true;
+    local.node = field(up, "source");
+    remote.node = field(up, "target");
+    auto a = field(up, "channel"), b = field(down, "channel");
+    for (auto &[key, pem] : trusted.certs) {
+        auto name = key.first == "edge" ? local.node : remote.node;
+        local.certs[{name, key.second}] = pem;
+    }
+    remote.certs = local.certs;
+    local.lanes = remote.lanes = {{a, {local.node, remote.node, "link"}},
+                                  {b, {remote.node, local.node, "link"}}};
+    local.messages[{a, 1}] = up;
+    remote.messages[{b, 1}] = down;
+    local.lanes.at(a).published = remote.lanes.at(b).published = 1;
+    auto q = start(local, "link", {{"name", "test"}, {"version", "1"}, {"build", "1"}});
+    attach(local, remote.node, q, {201, gzip(open(remote, q, local.node).dump())});
+    int i = 0;
+    auto transfer = [&](const std::string &channel) {
+        auto batch = next_batch(local, ek, channel);
+        Request req{root + std::string("/") + local.session.id + "/lanes/" + channel,
+                    uid(++i), "", gzip(batch.dump())};
+        auto body = exchange(remote, hk, batch);
+        finish(local, ek, req, {200, gzip(body.dump())});
+        return body;
+    };
+    assert(transfer(a) == fixtures.at(2));
+    transfer(b);
+    assert(local.pending.at({b, 1}).at("operation_id") == down.at("payload").at("operation_id"));
+    assert(transfer(b).at("confirmed").at("results") == Json::array({1}));
+    assert(local.pending.empty() && remote.lanes.at(b).sent == 1);
+    std::cout << "control envelopes passed\n";
+}
+#endif
+void sessions(std::string dir, const char *fixtures)
 {
     auto file = [&](std::string name) { return read_file(dir + "/" + name); };
     auto ca = file("ca.crt");
@@ -173,17 +285,24 @@ void sessions(std::string dir)
     auto ek = credentials("edge"), hk = credentials("hub"), rotated = credentials("next");
     rejects([&] { Credentials bad(file("hub.key"), file("edge.crt"), ca); });
     Store hub;
-    State edge;
+    Store edge;
     hub.node = "hub";
+    edge.is_edge = true;
     edge.node = "edge";
     for (auto name : {"edge", "hub", "next"}) {
         auto pem = file(std::string(name) + ".crt");
         hub.certs[{std::string(name) == "next" ? "edge" : name, key_id(certificate(pem).get())}] = pem;
     }
+#ifdef TEST_CANONICALIZER
+    if (fixtures)
+        controls(Json::parse(read_file(fixtures)), ek, hk, hub);
+#else
+    assert(!fixtures);
+#endif
     edge.certs = hub.certs;
     edge.lanes = hub.lanes = {{"up", {"edge", "hub", "link"}}, {"down", {"hub", "edge", "link"}}};
     edge.messages[{"up", 1}] = message("up", 1);
-    edge.messages[{"up", 2}] = message("up", 2, "unknown");
+    edge.messages[{"up", 2}] = message("up", 2, "dependent");
     hub.messages[{"down", 1}] = message("down", 1);
     edge.lanes.at("up").published = 2;
     hub.lanes.at("down").published = 1;
@@ -209,10 +328,10 @@ void sessions(std::string dir)
     });
     hub.fingerprint = hash_bytes(token);
     assert(verify_access(auth, lookup, hub.now()).fingerprint == hub.fingerprint);
-    rejects([&] { verify_access(auth, lookup, hub.now() + 200000); });
-    rejects([&] { verify_access(auth + "x", lookup, hub.now()); });
+    rejects([&] { verify_access(auth, lookup, hub.now() + 200000); }, 401, "unauthorized");
+    rejects([&] { verify_access(auth + "x", lookup, hub.now()); }, 401, "unauthorized");
     p.issuers.clear();
-    rejects([&] { verify_access(auth, lookup, hub.now()); });
+    rejects([&] { verify_access(auth, lookup, hub.now()); }, 401, "unauthorized");
     p.issuers.insert("issuer");
     auto call = [&](const Request &req) { return handle(hub, hk, lookup, req); };
     int i = 100;
@@ -222,26 +341,26 @@ void sessions(std::string dir)
         auto req = post(root, q);
         auto bad = q;
         bad["v"] = "0.3";
-        assert(call(post(root, bad)).json().at("code") == "ERR-400-180");
+        problem_is(call(post(root, bad)), 400, "ERR-400-180");
         auto plain = req;
         plain.encoding = "";
-        assert(call(plain).status == 415);
+        problem_is(call(plain), 415, "encoding");
         auto a = std::async(std::launch::async, call, req);
         auto b = call(req);
         assert(a.get().body == b.body && b.status == 201);
         auto saved = hub.fingerprint;
         hub.fingerprint.clear();
-        assert(call(req).status == 403);
+        problem_is(call(req), 403, "ERR-403-189");
         hub.fingerprint = saved;
         req.path += "/close";
-        assert(call(req).json().at("code") == "ERR-400-182");
+        problem_is(call(req), 400, "ERR-400-182");
         attach(edge, "hub", q, b);
         return root + std::string("/") + edge.session.id;
     };
     auto path = connect();
     auto lane = [&](std::string c, Json q) { return post(path + "/lanes/" + c, q); };
     edge.lanes.at("up").published = 3;
-    edge.messages[{"up", 3}] = message("up", 3);
+    edge.messages[{"up", 3}] = message("up", 3, "unknown");
     auto up = next_batch(edge, ek, "up");
     assert(up.at("messages").size() == 2);
     assert(next_batch(edge, rotated, "up") == up);
@@ -251,56 +370,91 @@ void sessions(std::string dir)
     edge.certs = saved;
     auto bad = up;
     bad["messages"][1]["type"] = "changed";
-    assert(call(lane("up", bad)).status == 400 && hub.first.empty());
+    auto invalid = call(lane("up", bad));
+    assert(invalid.status == 400 && invalid.json().at("code") == "ERR-400-183" && hub.first.empty());
     bad = up;
     bad["messages"][1]["target"] = "other";
-    assert(call(lane("up", bad)).status == 400);
+    invalid = call(lane("up", bad));
+    assert(invalid.status == 400 && invalid.json().at("code") == "ERR-400-183");
+    assert(hub.probe->accepts == 0);
     auto gap = up;
     gap["messages"].erase(0);
     assert(call(lane("up", gap)).json().at("received") == 0);
+    Index second{"up", 2};
+    assert(hub.first.at(second).at("state") == "waiting_predecessor");
     auto req = lane("up", up);
+    hub.probe->fail = "commit";
+    auto failure = call(req);
+    assert(failure.status == 500 && failure.json().at("code") == "exchange" &&
+           failure.json().dump().find("private diagnostic") == std::string::npos &&
+           !hub.first.contains({"up", 1}) && !hub.cache.contains({"edge", req.key}));
+    hub.probe->fail.clear();
     assert(!edge.lanes.at("up").sent && !hub.lanes.at("up").received);
     auto lost = call(req);
     assert(lost.status == 200 && hub.lanes.at("up").received == 2 && !edge.lanes.at("up").sent);
     hub.certs.clear();
-    assert(call(req).status == 400);
+    problem_is(call(req), 400, "ERR-400-183");
     hub.certs = saved;
+    assert(hub.current.at(second).at("state") == "applied");
+    auto repeated = call(lane("up", gap)).json();
+    assert(repeated.at("received") == 2 && repeated.at("results").at(0).at("state") == "waiting_predecessor");
+    Store restarted;
+    static_cast<State &>(restarted) = hub;
+    restarted.probe = std::make_shared<Probe>();
+    auto &cached = restarted.cache.at({"edge", req.key});
+    cached.body = Json::parse(cached.body.dump(2));
+    auto repacked = req;
+    repacked.body[4] = 1; // gzip MTIME
+    assert(repacked.body != req.body && inflate_one(repacked.body) == inflate_one(req.body));
+    auto replay = handle(restarted, hk, lookup, repacked);
+    assert(replay.status == lost.status && replay.json() == lost.json() &&
+           restarted.session.counts == hub.session.counts && restarted.probe->accepts == 0);
     auto retry = call(req);
     assert(retry.body == lost.body && retry.json().at("parked").size() == 1 && hub.first.size() == 2);
     auto changed = req;
     changed.body = gzip(up.dump() + " ");
-    assert(call(changed).json().at("code") == "ERR-400-182");
+    problem_is(call(changed), 400, "ERR-400-182");
+    rollback(edge, ek, req, retry, "save");
+    rollback(edge, ek, req, retry, "commit");
     finish(edge, ek, req, retry);
     finish(edge, ek, req, retry);
     assert(edge.lanes.at("up").sent == 2);
     auto down = next_batch(edge, ek, "down");
     auto high = down;
     high["confirm"]["received"] = 2;
-    assert(call(lane("down", high)).status == 400);
+    problem_is(call(lane("down", high)), 400, "ERR-400-183");
     auto tiny = down;
     tiny["max_bytes"] = 1;
-    assert(call(lane("down", tiny)).status == 413);
+    problem_is(call(lane("down", tiny)), 413, "size");
     auto pull = lane("down", down);
     auto reply = call(pull);
     assert(reply.status == 200);
     auto broken = reply.json();
-    broken["messages"][0]["signature"] = nullptr;
+    broken["messages"].push_back(Json(broken.at("messages").at(0)));
+    broken["messages"][1]["signature"] = nullptr;
+    broken["messages"][1]["serial"] = 2;
+    edge.session.bounds.at("down") = 2;
     rejects([&] { finish(edge, ek, pull, Response{200, gzip(broken.dump())}); });
-    assert(!edge.lanes.at("down").received);
+    edge.session.bounds.at("down") = 1;
+    assert(!edge.lanes.at("down").received && !edge.probe->accepts);
+    rollback(edge, ek, pull, reply, "accept");
+    rollback(edge, ek, pull, reply, "commit");
     finish(edge, ek, pull, reply);
-    assert(edge.pending.size() == 1 && !hub.lanes.at("down").sent);
+    assert(edge.lanes.at("down").received == 1 && edge.pending.size() == 1 && !hub.lanes.at("down").sent);
     auto ack = lane("down", next_batch(edge, ek, "down"));
     assert(call(ack).status == 200 && hub.lanes.at("down").sent == 1 && edge.pending.size() == 1);
     auto previous = path;
     path = connect();
     assert(path != previous);
-    assert(call(post(previous + "/lanes/down", parse_wire(inflate_one(ack.body)))).json().at("code") ==
-           "ERR-400-181");
+    problem_is(call(post(previous + "/lanes/down", parse_wire(inflate_one(ack.body)))), 400, "ERR-400-181");
     ack = lane("down", next_batch(edge, ek, "down"));
-    finish(edge, ek, ack, call(ack));
+    auto confirmation = call(ack);
+    rollback(edge, ek, ack, confirmation, "ack");
+    finish(edge, ek, ack, confirmation);
     assert(edge.pending.empty() && hub.results.size() == 1);
     auto send = lane("up", next_batch(edge, rotated, "up"));
     finish(edge, rotated, send, call(send));
+    assert(edge.results.at({"up", 3}).at("state") == "parked");
     auto end = post(path + "/close", closing(edge.session, "ok"));
     auto done = call(end);
     assert(done.status == 200 && done.body == call(end).body && hub.session.closed);
@@ -309,9 +463,9 @@ void sessions(std::string dir)
     path = connect();
     hub.clock = edge.clock = hub.session.expires;
     rejects([&] { next_batch(edge, ek, "up"); });
-    assert(call(post(path + "/close", closing(edge.session, "partial"))).json().at("code") == "ERR-400-181");
+    problem_is(call(post(path + "/close", closing(edge.session, "partial"))), 400, "ERR-400-181");
     hub.clock += 86401;
-    assert(call(end).json().at("code") == "ERR-400-181");
+    problem_is(call(end), 400, "ERR-400-181");
 }
 int main(int argc, char **argv)
 {
@@ -322,9 +476,15 @@ int main(int argc, char **argv)
     }
 #ifdef TEST_CANONICALIZER
     set_mq_canonicalizer(TEST_CANONICALIZER);
+    auto numbers = Json::parse("[333333333.33333329,1E30,4.50,2e-3,0.000000000000000000000000001]");
+    assert(canonicalizer(Json::parse("[-0.0,1e-6,1e-7]")) == "[0,0.000001,1e-7]");
+    assert(canonicalizer(numbers) == "[333333333.3333333,1e+30,4.5,0.002,1e-27]");
+    assert(canonicalizer(Json::parse(R"({"\ufb33":1,"\ud83d\ude00":2,"\r":3})")) ==
+           R"({"\r":3,"😀":2,"דּ":1})");
+    std::cout << "canonical bytes passed\n";
 #else
     set_mq_canonicalizer([](const Json &v) { return v.dump(); });
 #endif
-    sessions(argv[1]);
+    sessions(argv[1], argc > 2 ? argv[2] : nullptr);
     std::cout << "sessions passed\n";
 }

@@ -20,7 +20,7 @@ keys=$!
 wait "$keys"
 "$dir/test" &
 wire=$!
-"$dir/test" "$dir" &
+"$dir/test" "$dir" ${MQ_CONTROLS:+"$MQ_CONTROLS"} &
 sessions=$!
 rc=0
 wait "$wire" || rc=1

@@ -44,7 +44,8 @@ struct Session {
 };
 struct CacheEntry {
     std::string path, digest;
-    Response response;
+    int status;
+    Json body;
     Serial expires;
 };
 inline void check_session(const Session &s, const Json &q, const std::string &peer, Serial now)
@@ -164,6 +165,20 @@ inline void fit_batch(const Json &body, Json &batch, size_t budget)
         batch.erase(batch.begin() + batch.size() / 2, batch.end());
     }
 }
+// Storage returns the immutable first outcome and the current contiguous
+// cursor together. A gap can keep the cursor below this message's serial.
+template <class Tx>
+Json accept_message(Tx &tx, const std::string &channel, const Json &message, Serial bound)
+{
+    auto receipt = tx.wire_accept(channel, message);
+    auto &result = receipt.at("result");
+    check_result(result, message);
+    auto received = cursor(receipt.at("received"));
+    auto &lane = tx.lanes.at(channel);
+    require(received >= lane.received && received <= bound);
+    lane.received = received;
+    return result;
+}
 template <class Tx> Json exchange(Tx &tx, const Credentials &keys, const Json &q)
 {
     auto c = field(q, "channel");
@@ -193,8 +208,7 @@ template <class Tx> Json exchange(Tx &tx, const Credentials &keys, const Json &q
         out = queue(tx, keys, c, bound);
     } else
         for (auto &m : messages) {
-            auto r = tx.wire_accept(c, m);
-            check_result(r, m);
+            auto r = accept_message(tx, c, m, bound);
             outcomes.push_back(r);
             if (r.at("state") == "applied")
                 accepted.push_back(r.at("serial"));
@@ -282,8 +296,8 @@ Response handle(Store &store, const Credentials &keys, Lookup lookup, const Requ
                                 m, [&](const auto &node, const auto &kid) { return tx.wire_cert(node, kid); });
                 };
                 recheck(q);
-                recheck(entry.response.json());
-                return entry.response;
+                recheck(entry.body);
+                return {entry.status, gzip(entry.body.dump())};
             }
             require(q.at("v") == "0.4", 400, "ERR-400-180");
             Json body;
@@ -306,7 +320,8 @@ Response handle(Store &store, const Credentials &keys, Lookup lookup, const Requ
             }
             Response res{req.path == root ? 201 : 200, gzip(body.dump())};
             cache.insert_or_assign(
-                key, CacheEntry{req.path, digest, res, std::max(tx.session.expires, tx.now() + 86400)});
+                key, CacheEntry{req.path, digest, res.status, std::move(body),
+                                std::max(tx.session.expires, tx.now() + 86400)});
             return res;
         });
     } catch (const Error &e) {
@@ -389,7 +404,7 @@ Json next_batch(Tx &tx, const Credentials &keys, const std::string &channel, siz
     return q;
 }
 template <class Tx>
-void finish(Tx &tx, const Credentials &keys, const Request &request, const Response &response)
+void apply_response(Tx &tx, const Credentials &keys, const Request &request, const Response &response)
 {
     require(response.status == 200 && response.content_type == "application/json");
     auto q = parse_wire(inflate_one(request.body)), body = response.json();
@@ -439,11 +454,23 @@ void finish(Tx &tx, const Credentials &keys, const Request &request, const Respo
         for (auto &k : numbers)
             tx.ack_result(c, cursor(k));
         for (auto &m : messages)
-            tx.wire_accept(c, m);
+            accept_message(tx, c, m, bound);
     }
     auto &count = s.counts.at(c);
     count.first += sent.size() + messages.size();
     count.second += request.body.size() + response.body.size();
+}
+// The completion marker, outcomes, acknowledgements and totals commit together.
+template <class Store>
+void finish(Store &store, const Credentials &keys, const Request &request, const Response &response)
+{
+    try {
+        store.transaction([&](auto &tx) {
+            apply_response(tx, keys, request, response);
+        });
+    } catch (const Json::exception &) {
+        throw Error(400, "ERR-400-183");
+    }
 }
 inline Json closing(const Session &s, const std::string &result)
 {
