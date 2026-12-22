@@ -119,6 +119,23 @@ inline void check_result(const Json &result, const Json &m)
             result.at("operation_id") == m.at("payload").value("operation_id", Json(nullptr)));
     check_result_state(result);
 }
+inline Serial check_message(const Json &m, const std::string &source, const std::string &target,
+                            const std::string &channel)
+{
+    auto n = cursor(m.at("serial"));
+    require(n && m.at("source") == source && m.at("target") == target && m.at("channel") == channel &&
+            m.at("key") == nullptr);
+    field(m, "type");
+    field(m, "route");
+    field(m.at("payload"), "v");
+    auto date = field(m, "created");
+    require(date.size() == 24 && date[19] == '.' && date[23] == 'Z' &&
+            date.find_first_not_of("0123456789", 20) == 23);
+    std::tm tm{};
+    auto end = strptime(date.c_str(), "%FT%T", &tm);
+    require(end == date.data() + 19 && utc(timegm(&tm)).substr(0, 19) == date.substr(0, 19));
+    return n;
+}
 template <class Tx>
 void verify_batch(Tx &tx, const Credentials &keys, const Json &messages, const std::string &channel,
                   const Lane &lane, Serial bound)
@@ -126,18 +143,8 @@ void verify_batch(Tx &tx, const Credentials &keys, const Json &messages, const s
     require(messages.is_array() && messages.size() <= lane.batch);
     Serial last = 0;
     for (auto &m : messages) {
-        auto n = cursor(m.at("serial"));
-        require(n > last && n <= bound && m.at("source") == lane.source && m.at("target") == lane.target &&
-                m.at("channel") == channel && m.at("key") == nullptr);
-        field(m, "type");
-        field(m, "route");
-        field(m.at("payload"), "v");
-        auto date = field(m, "created");
-        require(date.size() == 24 && date[19] == '.' && date[23] == 'Z' &&
-                date.find_first_not_of("0123456789", 20) == 23);
-        std::tm tm{};
-        auto end = strptime(date.c_str(), "%FT%T", &tm);
-        require(end == date.data() + 19 && utc(timegm(&tm)).substr(0, 19) == date.substr(0, 19));
+        auto n = check_message(m, lane.source, lane.target, channel);
+        require(n > last && n <= bound);
         keys.verify(m, [&](const auto &source, const auto &kid) {
             return storage([&] { return tx.wire_cert(source, kid); });
         });
@@ -164,7 +171,7 @@ template <class Tx> Json queue(Tx &tx, const Credentials &keys, const std::strin
     verify_batch(tx, keys, messages, channel, lane, bound);
     return messages;
 }
-inline Session opened_session(const Json &body, const std::string &peer, Serial now)
+inline Session opened_session(const Json &body, const std::string &peer, std::optional<Serial> now)
 {
     auto &versions = array(body, "v_supported");
     require(body.at("v") == "0.4" && std::find(versions.begin(), versions.end(), "0.4") != versions.end());
@@ -177,7 +184,7 @@ inline Session opened_session(const Json &body, const std::string &peer, Serial 
     auto end = strptime(expires.c_str(), "%FT%T", &tm);
     require(end == expires.data() + 19 && std::string_view(end) == ".000Z");
     s.expires = timegm(&tm);
-    require(utc(s.expires) == expires && s.expires > now);
+    require(utc(s.expires) == expires && (!now || s.expires > *now));
     return s;
 }
 template <class Tx> Json open(Tx &tx, const Json &q, const std::string &peer)
@@ -339,6 +346,80 @@ template <class Tx> Json close(Tx &tx, const Json &q)
     return {
         {"v", "0.4"}, {"session", s.id}, {"result", result}, {"evidence", list()}, {"evidence_pending", false}};
 }
+inline Json check_lane_reply(const Json &q, const Json &body)
+{
+    require(body.at("channel") == q.at("channel") && body.at("target") == q.at("target") &&
+            body.at("floor") == nullptr);
+    auto &confirm = q.at("confirm");
+    auto &ack = body.at("confirmed");
+    require(ack.at("floor") == "none" && ack.at("received") == confirm.at("received"));
+    Json numbers = list();
+    for (auto &r : array(confirm, "results"))
+        numbers.push_back(r.at("serial"));
+    require(array(ack, "results") == numbers);
+    array(body, "messages");
+    auto &results = array(body, "results");
+    auto &sent = array(q, "messages");
+    cursor(body.at("received"));
+    require(results.size() == sent.size());
+    cursor(body.at("depth"));
+
+    Json accepted = list(), parked = list();
+    for (size_t i = 0; i < results.size(); ++i) {
+        auto &r = results[i];
+        check_result(r, sent[i]);
+        if (r.at("state") == "applied")
+            accepted.push_back(r.at("serial"));
+        else
+            parked.push_back({{"serial", r.at("serial")}, {"code", r.at("code")}, {"detail", r.at("detail")}});
+    }
+    require(array(body, "accepted") == accepted && array(body, "parked") == parked);
+    return numbers;
+}
+inline void check_close_reply(const Json &q, const Json &body)
+{
+    require(body.at("v") == "0.4" && body.at("session") == q.at("session") &&
+            body.at("result") == q.at("result") && array(body, "evidence").empty() &&
+            body.at("evidence_pending") == false);
+}
+// A replay belongs to the original call, even after its session has expired
+// or the peer has negotiated a different set of channels.
+inline void check_cached_reply(const std::string &path, const Json &q, const Json &body,
+                               const std::string &node, const std::string &peer)
+{
+    if (path == root) {
+        auto session = opened_session(body, peer, std::nullopt);
+        auto &requested = array(q, "lanes");
+        for (auto &lane : array(body, "lanes")) {
+            auto c = field(lane, "channel");
+            auto target = field(lane, "target");
+            auto it = std::find_if(requested.begin(), requested.end(), [&](const auto &item) {
+                return item.at("channel") == c && item.at("target") == target;
+            });
+            require(it != requested.end());
+            auto received = cursor(lane.at("received"));
+            auto published = cursor(lane.at("published"));
+            require(target == session.peer ? received == 0 && published >= cursor(it->at("received"))
+                                           : published == 0 && received <= cursor(it->at("published")));
+            require(session.bounds.emplace(c, published).second);
+        }
+        require(!session.bounds.empty());
+    } else if (path.find("/lanes/") == std::string::npos) {
+        check_close_reply(q, body);
+    } else {
+        check_lane_reply(q, body);
+        auto &messages = array(body, "messages");
+        bool up = q.at("target") == node;
+        require(up ? messages.empty() : body.at("received") == 0);
+        auto last = cursor(q.at("confirm").at("received"));
+        for (auto &m : messages) {
+            auto n = check_message(m, node, peer, field(q, "channel"));
+            require(n > last);
+            field(m, "signature");
+            last = n;
+        }
+    }
+}
 inline Response problem(const Request &req, int status, const std::string &code)
 {
     Json j = {{"type", "urn:apostol:error:" + code},
@@ -393,6 +474,7 @@ Response handle(Store &store, const Credentials &keys, Lookup lookup, const Requ
                 auto replay = storage([&] {
                     bool lane = req.path.find("/lanes/") != std::string::npos;
                     require(entry.status == (req.path == root ? 201 : 200) && entry.body.at("v") == "0.4");
+                    check_cached_reply(req.path, q, entry.body, tx.node, peer);
                     Response res{entry.status, lane ? entry.compressed : gzip(entry.body.dump())};
                     if (lane) {
                         require(entry.wire_bytes > 0 && entry.wire_bytes <= max_integer &&
@@ -550,30 +632,14 @@ void apply_response(Tx &tx, const Credentials &keys, const Request &request, con
     bool up = l.source == tx.node;
     require(body.at("v") == "0.4" && body.at("channel") == c && body.at("target") == l.target &&
             body.at("floor") == nullptr);
-    auto &confirm = q.at("confirm");
-    auto &ack = body.at("confirmed");
-    require(ack.at("floor") == "none" && ack.at("received") == confirm.at("received"));
-    Json numbers = list();
-    for (auto &r : array(confirm, "results"))
-        numbers.push_back(r.at("serial"));
-    require(array(ack, "results") == numbers);
+    auto numbers = check_lane_reply(q, body);
     auto &messages = array(body, "messages");
     auto &results = array(body, "results");
     auto &sent = array(q, "messages");
     auto n = cursor(body.at("received"));
-    require(n <= bound && results.size() == sent.size() && (up ? messages.empty() : n == 0));
+    require(n <= bound && (up ? messages.empty() : n == 0));
     auto depth = cursor(body.at("depth"));
-    require(up ? depth == bound - n : depth <= bound - cursor(confirm.at("received")));
-    Json accepted = list(), parked = list();
-    for (size_t i = 0; i < results.size(); ++i) {
-        auto &r = results[i];
-        check_result(r, sent[i]);
-        if (r.at("state") == "applied")
-            accepted.push_back(r.at("serial"));
-        else
-            parked.push_back({{"serial", r.at("serial")}, {"code", r.at("code")}, {"detail", r.at("detail")}});
-    }
-    require(array(body, "accepted") == accepted && array(body, "parked") == parked);
+    require(up ? depth == bound - n : depth <= bound - cursor(q.at("confirm").at("received")));
     verify_batch(tx, keys, messages, c, l, bound);
     if (up) {
         for (auto &r : results)
@@ -604,9 +670,8 @@ inline void complete(Session &session, const Json &request, const Response &resp
 {
     require(response.status == 200 && response.content_type == "application/json");
     auto body = response.json();
-    require(body.at("v") == "0.4" && body.at("session") == session.id && request.at("session") == session.id &&
-            body.at("result") == request.at("result") && array(body, "evidence").empty() &&
-            body.at("evidence_pending") == false);
+    require(request.at("session") == session.id);
+    check_close_reply(request, body);
     session.closed = true;
 }
 } // namespace apostol::mqservice

@@ -876,6 +876,77 @@ void sessions(std::string dir, const char *fixtures)
     }
     auto done = call(end);
     assert(done.status == 200 && done.body == call(end).body && hub.session.closed);
+    {
+        // Every kind of stored success is checked before it is replayed.
+        Store stored;
+        static_cast<State &>(stored) = hub;
+        auto opening = post(root, start(edge, "link", {{"name", "test"}, {"version", "1"}, {"build", "1"}}));
+        auto opened = handle(stored, hk, lookup, opening);
+        assert(opened.status == 201);
+        stored.clock = stored.session.expires + 1;
+        {
+            // The channel name does not decide which kind of reply is stored.
+            Store named;
+            static_cast<State &>(named) = stored;
+            auto q = parse_wire(inflate_one(send.body));
+            q["channel"] = "close";
+            auto renamed = send;
+            renamed.key = uid(++i);
+            renamed.path = path + "/lanes/close";
+            for (auto &m : q["messages"]) {
+                m["channel"] = "close";
+                m["signature"] = nullptr;
+                m["signature"] = ek.sign(m);
+            }
+            renamed.body = gzip(q.dump());
+            auto entry = named.cache.at({"edge", send.key});
+            entry.path = renamed.path;
+            entry.digest = hash_bytes(q.dump());
+            entry.body["channel"] = "close";
+            entry.compressed = gzip(entry.body.dump());
+            named.cache[{"edge", renamed.key}] = entry;
+            named.expiry[{"edge", renamed.key}] = named.now() + 60;
+            assert(handle(named, hk, lookup, renamed).status == 200);
+        }
+        int leaked = 0;
+        auto corrupt = [&](const char *name, const Request &r, std::function<void(Json &)> change) {
+            Store damaged;
+            static_cast<State &>(damaged) = stored;
+            auto intact = handle(damaged, hk, lookup, r);
+            assert(intact.status == (r.path == root ? 201 : 200));
+            auto &entry = damaged.cache.at({"edge", r.key});
+            change(entry.body);
+            if (!entry.compressed.empty())
+                entry.compressed = gzip(entry.body.dump());
+            State before = damaged;
+            auto reply = handle(damaged, hk, lookup, r);
+            if (reply.status != 500 || reply.json().at("code") != "exchange") {
+                std::cerr << "replayed damaged " << name << ": " << reply.status << "\n";
+                ++leaked;
+            }
+            assert(damaged == before);
+        };
+        for (auto key : {"session", "expires", "v_supported", "lanes"})
+            corrupt(key, opening, [&](Json &v) { v.erase(key); });
+        corrupt("open lanes", opening, [](Json &v) { v["lanes"].clear(); });
+        corrupt("open channel", opening, [](Json &v) { v["lanes"][0]["channel"] = "other"; });
+        corrupt("open cursor", opening, [](Json &v) { v["lanes"][0]["received"] = "0"; });
+        corrupt("open duplicate", opening, [](Json &v) { v["lanes"].push_back(Json(v["lanes"][0])); });
+        for (auto key : {"channel", "target", "received", "accepted", "parked", "results", "depth", "messages",
+                         "floor", "confirmed"})
+            for (auto &r : {send, pull})
+                corrupt(key, r, [&](Json &v) { v.erase(key); });
+        corrupt("up outcome", send, [](Json &v) { v["results"][0]["state"] = "invalid"; });
+        corrupt("up messages", send, [&](Json &v) { v["messages"].push_back(message("up", 4)); });
+        for (auto key : {"serial", "source", "target", "channel", "type", "route", "created", "payload", "key",
+                         "signature"})
+            corrupt(key, pull, [&](Json &v) { v["messages"][0].erase(key); });
+        corrupt("null signature", pull, [](Json &v) { v["messages"][0]["signature"] = nullptr; });
+        for (auto key : {"session", "result", "evidence", "evidence_pending"})
+            corrupt(key, end, [&](Json &v) { v.erase(key); });
+        corrupt("close result", end, [](Json &v) { v["result"] = "partial"; });
+        assert(!leaked);
+    }
     complete(edge.session, parse_wire(inflate_one(end.body)), done);
     assert(edge.session.closed);
     Store recovered;

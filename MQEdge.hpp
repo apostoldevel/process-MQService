@@ -109,7 +109,7 @@ inline Request prepare(WireStore &store, const Credentials &keys, const std::str
         bool live = !tx.session.id.empty() && !tx.session.closed && tx.session.expires > tx.now();
         if (tx.pending) {
             auto &r = *tx.pending;
-            if (live || r.path == root || r.path.ends_with("/close")) return r;
+            if (live || r.path.find("/lanes/") == r.path.npos) return r;
             tx.drop(r.key,"expired");
         }
         Request request{root,call_id(),{},{}};
@@ -148,10 +148,10 @@ inline void abandon(WireStore &store, const std::string &peer, const Request &r)
     });
 }
 
-inline void apply(WireStore &store, const Credentials &keys, const std::string &peer,
+inline bool apply(WireStore &store, const Credentials &keys, const std::string &peer,
                   const Request &r, const Response &reply)
 {
-    store.transaction([&](WireTx &tx) {
+    return store.transaction([&](WireTx &tx) {
         tx.remote(peer,r.key);
         auto q = parse_wire(inflate_one(r.body));
         if (r.path.find("/lanes/") != r.path.npos) {
@@ -165,8 +165,10 @@ inline void apply(WireStore &store, const Credentials &keys, const std::string &
             } else {
                 complete(tx.session,q,reply);
                 tx.close_call(r.key,q,reply.json());
+                return true;
             }
         }
+        return false;
     });
 }
 
@@ -218,8 +220,8 @@ public:
             abandon(store,peer,request);
         else if (status == 201 || status == 200) {
             try {
-                apply(store,keys,peer,request,answer);
-                return Response{request.path.ends_with("/close") ? 204 : 202,{}};
+                bool closed = apply(store,keys,peer,request,answer);
+                return Response{closed ? 204 : 202,{}};
             } catch (Refusal refusal) {
                 if (refusal == Refusal::session || request.path == root) abandon(store,peer,request);
             } catch (const Error &error) {
