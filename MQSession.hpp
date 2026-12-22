@@ -28,6 +28,7 @@ struct Lane {
     std::string source, target, link;
     Serial published = 0, sent = 0, received = 0;
     unsigned batch = 32, timeout = 60;
+    bool results_complete = false;
 };
 struct Session {
     bool operator==(const Session &) const = default;
@@ -164,20 +165,29 @@ template <class Tx> Json queue(Tx &tx, const Credentials &keys, const std::strin
     verify_batch(tx, keys, messages, channel, lane, bound);
     return messages;
 }
+inline Session opened_session(const Json &body, const std::string &peer, Serial now)
+{
+    auto &versions = array(body, "v_supported");
+    require(body.at("v") == "0.4" && std::find(versions.begin(), versions.end(), "0.4") != versions.end());
+    Session s;
+    s.peer = peer;
+    s.id = field(body, "session");
+    require(uuid(s.id));
+    auto expires = field(body, "expires");
+    std::tm tm{};
+    auto end = strptime(expires.c_str(), "%FT%T", &tm);
+    require(end == expires.data() + 19 && std::string_view(end) == ".000Z");
+    s.expires = timegm(&tm);
+    require(utc(s.expires) == expires && s.expires > now);
+    return s;
+}
 template <class Tx> Json open(Tx &tx, const Json &q, const std::string &peer)
 {
     require(q.at("peer") == peer, 403, "ERR-403-189");
     for (auto k : {"name", "version", "build"})
         field(q.at("software"), k);
     auto link = field(q, "link");
-    Session s;
-    s.id = storage([&] {
-        auto id = tx.uuid();
-        require(uuid(id));
-        return id;
-    });
-    s.peer = peer;
-    Json lanes = list();
+    std::map<std::string, Serial> requested;
     for (auto &item : array(q, "lanes")) {
         auto c = field(item, "channel");
         if (!tx.lanes.contains(c))
@@ -189,21 +199,27 @@ template <class Tx> Json open(Tx &tx, const Json &q, const std::string &peer)
         require(up ? l.target == tx.node : l.target == peer && l.source == tx.node);
         auto published = cursor(item.at("published")), received = cursor(item.at("received"));
         require(up ? received == 0 : published == 0 && received <= l.published);
-        require(s.bounds.emplace(c, up ? published : l.published).second);
-        s.counts[c] = {0, 0};
-        s.expires = std::max(s.expires, storage([&] { return tx.now(); }) + l.timeout);
-        lanes.push_back({{"channel", c},
-                         {"target", l.target},
-                         {"published", up ? 0 : l.published},
-                         {"received", up ? l.received : 0}});
+        require(requested.emplace(c, up ? published : l.published).second);
     }
-    require(!lanes.empty(), 403, "ERR-403-189");
-    tx.session = s;
-    return {{"v", "0.4"},
-            {"session", s.id},
-            {"v_supported", {"0.4"}},
-            {"expires", utc(s.expires)},
-            {"lanes", lanes}};
+    require(!requested.empty(), 403, "ERR-403-189");
+    return storage([&] {
+        auto body = tx.wire_open(peer, q);
+        auto s = opened_session(body, peer, tx.now());
+        for (auto &item : array(body, "lanes")) {
+            auto c = field(item, "channel");
+            auto bound = requested.at(c);
+            auto &l = tx.lanes.at(c);
+            require(field(item, "target") == l.target);
+            require(cursor(item.at("published")) == (l.source == peer ? 0 : bound));
+            auto received = cursor(item.at("received"));
+            require(received == (l.source == peer ? l.received : 0) && received <= bound);
+            require(s.bounds.emplace(c, bound).second);
+            s.counts[c] = {0, 0};
+        }
+        require(!s.bounds.empty());
+        tx.session = std::move(s);
+        return body;
+    });
 }
 inline std::string fit_batch(const Json &body, Json &batch, size_t budget)
 {
@@ -318,7 +334,7 @@ template <class Tx> Json close(Tx &tx, const Json &q)
         for (auto &[c, bound] : s.bounds) {
             auto &lane = tx.lanes.at(c);
             require(lane.target == tx.node ? lane.received >= bound
-                                           : lane.sent >= bound && storage([&] { return tx.results_complete(c, bound); }));
+                                           : lane.sent >= bound && lane.results_complete);
         }
     s.closed = true;
     return {
@@ -448,18 +464,7 @@ template <class Tx> void attach(Tx &tx, const std::string &peer, const Json &req
 {
     require(response.status == 201 && response.content_type == "application/json");
     auto body = response.json();
-    auto &versions = array(body, "v_supported");
-    require(body.at("v") == "0.4" && std::find(versions.begin(), versions.end(), "0.4") != versions.end());
-    Session s;
-    s.peer = peer;
-    s.id = field(body, "session");
-    require(uuid(s.id));
-    auto expires = field(body, "expires");
-    std::tm tm{};
-    auto end = strptime(expires.c_str(), "%FT%T", &tm);
-    require(end == expires.data() + 19 && std::string_view(end) == ".000Z");
-    s.expires = timegm(&tm);
-    require(utc(s.expires) == expires && s.expires > tx.now());
+    auto s = opened_session(body, peer, tx.now());
     auto &requested = array(request, "lanes");
     for (auto &item : array(body, "lanes")) {
         auto c = field(item, "channel");
@@ -574,8 +579,9 @@ void apply_response(Tx &tx, const Credentials &keys, const Request &request, con
     if (up) {
         for (auto &r : results)
             storage([&] { tx.save_result(c, cursor(r.at("serial")), r); });
-        if (n)
-            l.sent = std::max(l.sent, n);
+        // A retry can be smaller than the batch already received by the peer.
+        if (!sent.empty())
+            l.sent = std::max(l.sent, std::min(n, cursor(sent.back().at("serial"))));
     } else {
         for (auto &k : numbers)
             storage([&] { tx.ack_result(c, cursor(k)); });

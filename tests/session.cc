@@ -61,7 +61,7 @@ struct Probe {
     int accepts = 0;
     std::string fail;
     bool rollback_once = false;
-    std::function<void(Json &)> alter;
+    std::function<void(Json &)> alter, alter_open;
     void hit(const std::string &point) const
     {
         if (fail == point)
@@ -83,7 +83,28 @@ struct State {
     std::map<Index, Json> messages, first, results, pending;
     std::map<std::pair<std::string, std::string>, Json> finished;
     Serial now() const { return clock; }
-    std::string uuid() { return uid(++sequence); }
+    Json wire_open(const std::string &peer, const Json &q)
+    {
+        Json selected = list();
+        Serial expires = 0;
+        for (auto &item : array(q, "lanes")) {
+            auto c = field(item, "channel");
+            if (!lanes.contains(c))
+                continue;
+            auto &l = lanes.at(c);
+            if (l.link != field(q, "link") || l.target != field(item, "target") || !l.timeout || !l.batch)
+                continue;
+            expires = std::max(expires, now() + l.timeout);
+            selected.push_back({{"channel", c}, {"target", l.target},
+                                {"published", l.source == peer ? 0 : l.published},
+                                {"received", l.source == peer ? l.received : 0}});
+        }
+        Json body = {{"v", "0.4"}, {"session", uid(++sequence)}, {"v_supported", {"0.4"}},
+                     {"expires", utc(expires)}, {"lanes", selected}};
+        if (probe->alter_open)
+            probe->alter_open(body);
+        return body;
+    }
     std::string wire_peer(const Identity &id) const
     {
         return id.fingerprint == fingerprint && id.subject == "session" && id.audience == "client" &&
@@ -205,6 +226,9 @@ struct Store : State {
     {
         std::lock_guard guard(lock);
         State copy = *this;
+        for (auto &[c, bound] : copy.session.bounds)
+            if (copy.lanes.contains(c))
+                copy.lanes.at(c).results_complete = copy.results_complete(c, bound);
         auto commit = [&] {
             if (std::exchange(probe->rollback_once, false))
                 throw std::runtime_error("rollback");
@@ -372,6 +396,20 @@ void sessions(std::string dir, const char *fixtures)
     auto call = [&](const Request &req) { return handle(hub, hk, lookup, req); };
     int i = 100;
     auto post = [&](std::string path, Json q) { return Request{path, uid(++i), auth, gzip(q.dump())}; };
+    auto broken_open = [&](std::function<void(Json &)> change) {
+        auto q = start(edge, "link", {{"name", "test"}, {"version", "1"}, {"build", "1"}});
+        hub.probe->alter_open = change;
+        State before = hub;
+        problem_is(call(post(root, q)), 500, "exchange");
+        assert(hub == before);
+        hub.probe->alter_open = {};
+    };
+    broken_open([](Json &v) { v["session"] = "invalid"; });
+    broken_open([&](Json &v) { v["expires"] = utc(hub.clock); });
+    broken_open([](Json &v) { v["lanes"][0]["channel"] = "other"; });
+    broken_open([](Json &v) { v["lanes"][0]["target"] = "other"; });
+    broken_open([](Json &v) { v["lanes"][0]["published"] = 42; });
+    broken_open([](Json &v) { v["lanes"].push_back(Json(v["lanes"][0])); });
     auto connect = [&] {
         auto q = start(edge, "link", {{"name", "test"}, {"version", "1"}, {"build", "1"}});
         auto req = post(root, q);
@@ -396,6 +434,41 @@ void sessions(std::string dir, const char *fixtures)
         attach(edge, "hub", q, b);
         return root + std::string("/") + edge.session.id;
     };
+    {
+        Store local, remote;
+        static_cast<State &>(local) = edge;
+        static_cast<State &>(remote) = hub;
+        local.probe = std::make_shared<Probe>();
+        remote.probe = std::make_shared<Probe>();
+        local.messages[{"up", 2}] = message("up", 2, "unknown");
+        auto exchange = [&](const Request &r) { return handle(remote, hk, lookup, r); };
+        auto reopen = [&] {
+            auto q = start(local, "link", {{"name", "test"}, {"version", "1"}, {"build", "1"}});
+            attach(local, "hub", q, exchange(post(root, q)));
+        };
+        auto send = [&] {
+            return post(root + std::string("/") + local.session.id + "/lanes/up", next_batch(local, ek, "up"));
+        };
+        reopen();
+        auto lost = exchange(send());
+        assert(lost.status == 200 && remote.lanes.at("up").received == 2 && local.results.empty());
+        Index second{"up", 2};
+        auto parked = remote.first.at(second);
+        assert(parked.at("state") == "parked");
+        local.clock = remote.clock = local.session.expires + 1;
+        local.session = {};
+        local.lanes.at("up").batch = 1;
+        reopen();
+        auto first = send();
+        auto reply = exchange(first);
+        assert(reply.json().at("depth") == 0 && reply.json().at("received") == 2);
+        finish(local, ek, first, reply);
+        assert(local.lanes.at("up").sent == 1 && !local.results.contains(second));
+        auto retry = send();
+        finish(local, ek, retry, exchange(retry));
+        assert(local.lanes.at("up").sent == 2 && local.results.at(second) == parked &&
+               local.results.size() == 2 && remote.first.size() == 2);
+    }
     auto path = connect();
     auto lane = [&](std::string c, Json q) { return post(path + "/lanes/" + c, q); };
     edge.lanes.at("up").published = 3;
@@ -767,6 +840,13 @@ void sessions(std::string dir, const char *fixtures)
     rejects([&] { finish(edge, rotated, send, mismatch); }, 400, "ERR-400-182");
     assert(edge.results.at({"up", 3}).at("state") == "parked");
     auto end = post(path + "/close", closing(edge.session, "ok"));
+    {
+        Store incomplete;
+        static_cast<State &>(incomplete) = hub;
+        incomplete.results.clear();
+        problem_is(handle(incomplete, hk, lookup, end), 400, "ERR-400-183");
+        assert(!incomplete.session.closed);
+    }
     for (int variant : {0, 1, 2, 3}) {
         auto wrong = closing(edge.session, "ok");
         auto &rows = wrong["lanes"];
