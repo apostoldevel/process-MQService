@@ -89,6 +89,11 @@ struct State {
         return id.fingerprint == fingerprint && id.subject == "session" && id.audience == "client" &&
                        id.issuer == "issuer" ? "edge" : "";
     }
+    // Store::transaction already holds the mutex for the entire snapshot.
+    void wire_lock(const std::string &, const std::string &, const std::string &, const Json &) const
+    {
+        probe->hit("lock");
+    }
     std::string wire_cert(const std::string &peer, const std::string &kid) const
     {
         if (!certs.contains({peer, kid}))
@@ -180,7 +185,7 @@ struct State {
         return true;
     }
     void ack_result(std::string c, Serial n) { pending.erase({c, n}); probe->hit("ack"); }
-    std::optional<Json> mark_finished(std::string peer, std::string key, const Json &marker)
+    std::optional<Json> mark_finished(std::string peer, std::string key, const Json &marker, const Json &)
     {
         auto [it, added] = finished.emplace(std::pair{peer, key}, marker);
         probe->hit("marker");
@@ -379,6 +384,9 @@ void sessions(std::string dir, const char *fixtures)
         auto a = std::async(std::launch::async, call, req);
         auto b = call(req);
         assert(a.get().body == b.body && b.status == 201);
+        hub.probe->fail = "lock";
+        problem_is(call(req), 500, "exchange");
+        hub.probe->fail.clear();
         auto saved = hub.fingerprint;
         hub.fingerprint.clear();
         problem_is(call(req), 403, "ERR-403-189");

@@ -354,6 +354,9 @@ Response handle(Store &store, const Credentials &keys, Lookup lookup, const Requ
         return transact(store, [&](auto &tx) -> Response {
             auto peer = storage([&] { return tx.wire_peer(id); });
             require(!peer.empty(), 403, "ERR-403-189");
+            // Lock the verified peer and key, then load a fresh cache snapshot.
+            // The digest covers the original bytes, including JSON whitespace.
+            storage([&] { tx.wire_lock(peer, req.key, digest, q); });
             auto key = std::pair{peer, req.key};
             auto &cache = tx.cache;
             auto old = cache.find(key);
@@ -531,7 +534,7 @@ void apply_response(Tx &tx, const Credentials &keys, const Request &request, con
     // snapshot. Insertion rolls back with all other changes on any failure.
     Json marker = {{"session", field(q, "session")}, {"channel", c}, {"path", request.path},
                    {"digest", hash_bytes(bytes)}, {"response", body}, {"wire_bytes", charge}};
-    auto previous = storage([&] { return tx.mark_finished(s.peer, request.key, marker); });
+    auto previous = storage([&] { return tx.mark_finished(s.peer, request.key, marker, q); });
     if (previous) {
         require(*previous == marker, 400, "ERR-400-182");
         return;
