@@ -15,6 +15,26 @@
 namespace apostol
 {
 
+#ifdef WITH_SSL
+MQRole mq_role(Application& app)
+{
+    const auto* cfg = app.module_config("MQService");
+    const auto role = cfg ? mqservice::profile(*cfg) : MQRole::disabled;
+    if (role != MQRole::disabled) {
+        const auto& st = app.settings();
+        mqservice::own_conninfo(st.pg_conninfo_helper, app.config().json().at("postgres").at("exchange"),
+                                "postgres.exchange", {st.pg_conninfo_worker, st.pg_conninfo_kernel});
+    }
+    return role;
+}
+
+void register_mq_worker(Application& app)
+{
+    if (mq_role(app) != MQRole::disabled)
+        throw std::runtime_error("MQService: no transaction adapter registered");
+}
+#endif
+
 // ─── mode helpers ────────────────────────────────────────────────────────────
 
 const char* MQService::mode_name(Mode m) noexcept
@@ -39,6 +59,13 @@ bool MQService::parse_mode(std::string_view s, Mode& out) noexcept
 
 void MQService::on_start(EventLoop& loop, Application& app)
 {
+#ifdef WITH_SSL
+    // A role-specific profile requires the transaction adapter. Keep the
+    // existing command-only process available to legacy profiles.
+    if (const auto* cfg = app.module_config("MQService"); cfg && cfg->contains("role")
+        && mq_role(app) != MQRole::disabled)
+        throw std::runtime_error("MQService: no transaction adapter registered");
+#endif
     logger_ = &app.logger();
     loop_   = &loop;
 

@@ -3,6 +3,9 @@
 #ifdef WITH_POSTGRESQL
 
 #include "apostol/process_module.hpp"
+#ifdef WITH_SSL
+#include "MQWire.hpp"
+#endif
 
 #include "apostol/bot_session.hpp"
 #include "apostol/logger.hpp"
@@ -18,6 +21,10 @@ namespace apostol
 {
 
 class Application;
+#ifdef WITH_SSL
+MQRole mq_role(Application&);
+void register_mq_worker(Application&);
+#endif
 class EventLoop;
 
 // ─── MQService ───────────────────────────────────────────────────────────────
