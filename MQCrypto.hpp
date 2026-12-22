@@ -59,7 +59,7 @@ template <class Lookup> Identity verify_access(const std::string &header, Lookup
         require(a < b && parse_wire(decode(token.substr(0, a))).at("alg") == "HS256");
         auto claims = parse_wire(decode(token.substr(a + 1, b - a - 1)));
         auto iss = field(claims, "iss"), aud = field(claims, "aud"), sub = field(claims, "sub");
-        auto p = lookup(aud);
+        auto p = storage([&] { return lookup(aud); });
         require(p.audience == aud && !p.secret.empty() && p.issuers.contains(iss) &&
                 cursor(claims.at("exp")) > now);
         auto sig = decode(token.substr(b + 1));

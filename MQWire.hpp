@@ -3,6 +3,8 @@
 #include <zlib.h>
 #include <algorithm>
 #include <array>
+#include <charconv>
+#include <limits>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -21,6 +23,31 @@ struct Error : std::runtime_error {
     int status;
     Error(int s, const char *code) : std::runtime_error(code), status(s) {}
 };
+// Only typed refusals from the adapter can cross the storage boundary.
+enum class Refusal { version, session, key, protocol, unauthorized, forbidden };
+struct StorageFailure {};
+template <class F> auto storage(F f)
+{
+    try {
+        return f();
+    } catch (Refusal reason) {
+        throw reason;
+    } catch (...) {
+        throw StorageFailure{};
+    }
+}
+inline Error public_error(Refusal reason)
+{
+    switch (reason) {
+    case Refusal::version: return {400, "ERR-400-180"};
+    case Refusal::session: return {400, "ERR-400-181"};
+    case Refusal::key: return {400, "ERR-400-182"};
+    case Refusal::protocol: return {400, "ERR-400-183"};
+    case Refusal::unauthorized: return {401, "unauthorized"};
+    case Refusal::forbidden: return {403, "ERR-403-189"};
+    }
+    return {500, "exchange"};
+}
 inline void require(bool ok, int status = 400, const char *code = "ERR-400-183")
 {
     if (!ok)
@@ -39,7 +66,7 @@ inline long long cursor(const Json &v)
 }
 inline MQRole profile(const Json &j)
 {
-    if (j.is_null() || !j.value("enable", false))
+    if (j.is_null() || !j.value("enable", false) || !j.contains("role"))
         return MQRole::disabled;
     auto role = field(j, "role");
     require(role == "edge" || role == "hub");
@@ -123,6 +150,18 @@ struct Response {
     int status;
     std::string body;
     std::string content_type = "application/json", encoding = "gzip";
+    // Preserve individual MQ-Wire-Bytes fields so duplicates cannot be hidden.
+    std::vector<std::string> wire_bytes{};
+    long long charge() const
+    {
+        require(wire_bytes.size() == 1);
+        const auto &v = wire_bytes.front();
+        long long n = 0;
+        auto end = v.data() + v.size();
+        auto [ptr, ec] = std::from_chars(v.data(), end, n);
+        require(ec == std::errc{} && ptr == end && n > 0);
+        return n;
+    }
     Json json() const
     {
         require(encoding == "gzip");

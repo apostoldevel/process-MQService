@@ -21,17 +21,29 @@ int main(int argc, char **argv)
         std::cout << "disabled startup passed\n";
         return 0;
     }
-    set_mq_canonicalizer([](const mqservice::Json &v) { return v.dump(); });
-    for (bool worker : {false, true}) {
-        try {
-            if (worker)
-                register_mq_worker(app);
-            else
-                process.on_start(loop, app);
-            assert(false);
-        } catch (const std::runtime_error &e) {
-            assert(std::string(e.what()) == "MQService: no transaction adapter registered");
-        }
+    if (!app.module_config("MQService")->contains("role")) {
+        assert(mq_role(app) == MQRole::disabled);
+        register_mq_worker(app);
+        process.on_start(loop, app);
+        process.on_stop();
+        std::cout << "legacy startup passed\n";
+        return 0;
     }
+    auto refusal = [&](const char *expected) {
+        for (bool worker : {false, true}) {
+            try {
+                if (worker)
+                    register_mq_worker(app);
+                else
+                    process.on_start(loop, app);
+                assert(false);
+            } catch (const std::runtime_error &e) {
+                assert(std::string(e.what()) == expected);
+            }
+        }
+    };
+    refusal("MQService: missing canonicalizer");
+    set_mq_canonicalizer([](const mqservice::Json &v) { return v.dump(); });
+    refusal("MQService: no transaction adapter registered");
     std::cout << "enabled startup refusal passed\n";
 }

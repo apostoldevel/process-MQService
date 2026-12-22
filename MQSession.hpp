@@ -47,7 +47,42 @@ struct CacheEntry {
     int status;
     Json body;
     Serial expires;
+    Serial wire_bytes = 0;
+    std::string compressed{};
 };
+inline void account(std::pair<Serial, Serial> &counts, Serial messages, Serial bytes)
+{
+    // Totals must also round-trip through the closing JSON document.
+    require(counts.first >= 0 && counts.first <= std::numeric_limits<int>::max() - messages &&
+            counts.second >= 0 && counts.second <= max_integer - bytes, 500, "exchange");
+    counts.first += messages;
+    counts.second += bytes;
+}
+// A callback may reject external input. Failures from starting or committing
+// the transaction itself are always internal unless explicitly classified.
+template <class Store, class F> auto transact(Store &store, F f)
+{
+    struct Rejected { Error error; };
+    try {
+        return store.transaction([&](auto &tx) {
+            try {
+                return f(tx);
+            } catch (const Error &e) {
+                throw Rejected{e};
+            } catch (const Json::exception &) {
+                throw Rejected{{400, "ERR-400-183"}};
+            } catch (const std::out_of_range &) {
+                throw Rejected{{400, "ERR-400-183"}};
+            }
+        });
+    } catch (const Rejected &r) {
+        throw r.error;
+    } catch (Refusal r) {
+        throw public_error(r);
+    } catch (...) {
+        throw Error(500, "exchange");
+    }
+}
 inline void check_session(const Session &s, const Json &q, const std::string &peer, Serial now)
 {
     require(!s.id.empty(), 400, "ERR-400-181");
@@ -86,7 +121,9 @@ void verify_batch(Tx &tx, const Credentials &keys, const Json &messages, const s
         std::tm tm{};
         auto end = strptime(date.c_str(), "%FT%T", &tm);
         require(end == date.data() + 19 && utc(timegm(&tm)).substr(0, 19) == date.substr(0, 19));
-        keys.verify(m, [&](const auto &source, const auto &kid) { return tx.wire_cert(source, kid); });
+        keys.verify(m, [&](const auto &source, const auto &kid) {
+            return storage([&] { return tx.wire_cert(source, kid); });
+        });
         last = n;
     }
 }
@@ -117,8 +154,11 @@ template <class Tx> Json open(Tx &tx, const Json &q, const std::string &peer)
         field(q.at("software"), k);
     auto link = field(q, "link");
     Session s;
-    s.id = tx.uuid();
-    require(uuid(s.id));
+    s.id = storage([&] {
+        auto id = tx.uuid();
+        require(uuid(id));
+        return id;
+    });
     s.peer = peer;
     Json lanes = list();
     for (auto &item : array(q, "lanes")) {
@@ -134,7 +174,7 @@ template <class Tx> Json open(Tx &tx, const Json &q, const std::string &peer)
         require(up ? received == 0 : published == 0 && received <= l.published);
         require(s.bounds.emplace(c, up ? published : l.published).second);
         s.counts[c] = {0, 0};
-        s.expires = std::max(s.expires, tx.now() + l.timeout);
+        s.expires = std::max(s.expires, storage([&] { return tx.now(); }) + l.timeout);
         lanes.push_back({{"channel", c},
                          {"target", l.target},
                          {"published", up ? 0 : l.published},
@@ -148,14 +188,15 @@ template <class Tx> Json open(Tx &tx, const Json &q, const std::string &peer)
             {"expires", utc(s.expires)},
             {"lanes", lanes}};
 }
-inline void fit_batch(const Json &body, Json &batch, size_t budget)
+inline std::string fit_batch(const Json &body, Json &batch, size_t budget)
 {
     for (;;) {
         auto bytes = body.dump();
         if (bytes.size() <= limit) {
             try {
-                if (gzip(bytes).size() <= budget)
-                    return;
+                auto packed = gzip(bytes);
+                if (packed.size() <= budget)
+                    return packed;
             } catch (const Error &e) {
                 if (e.status != 413)
                     throw;
@@ -170,16 +211,19 @@ inline void fit_batch(const Json &body, Json &batch, size_t budget)
 template <class Tx>
 Json accept_message(Tx &tx, const std::string &channel, const Json &message, Serial bound)
 {
-    auto receipt = tx.wire_accept(channel, message);
-    auto &result = receipt.at("result");
-    check_result(result, message);
-    auto received = cursor(receipt.at("received"));
-    auto &lane = tx.lanes.at(channel);
-    require(received >= lane.received && received <= bound);
-    lane.received = received;
-    return result;
+    return storage([&] {
+        auto receipt = tx.wire_accept(channel, message);
+        require(receipt.is_object() && receipt.size() == 2);
+        auto &result = receipt.at("result");
+        check_result(result, message);
+        auto received = cursor(receipt.at("received"));
+        auto &lane = tx.lanes.at(channel);
+        require(received >= lane.received && received <= bound);
+        lane.received = received;
+        return result;
+    });
 }
-template <class Tx> Json exchange(Tx &tx, const Credentials &keys, const Json &q)
+template <class Tx> Json exchange(Tx &tx, const Credentials &keys, const Json &q, std::string &packed)
 {
     auto c = field(q, "channel");
     auto bound = tx.session.bounds.at(c);
@@ -199,13 +243,13 @@ template <class Tx> Json exchange(Tx &tx, const Credentials &keys, const Json &q
         for (auto &r : results) {
             auto n = cursor(r.at("serial"));
             require(n && n <= bound && (serials.empty() || cursor(serials.back()) < n));
-            check_result(r, tx.message(c, n));
-            tx.save_result(c, n, r);
+            check_result(r, storage([&] { return tx.message(c, n); }));
+            storage([&] { tx.save_result(c, n, r); });
             serials.push_back(n);
         }
         if (ack)
             l.sent = std::max(l.sent, ack);
-        out = queue(tx, keys, c, bound);
+        out = storage([&] { return queue(tx, keys, c, bound); });
     } else
         for (auto &m : messages) {
             auto r = accept_message(tx, c, m, bound);
@@ -228,7 +272,7 @@ template <class Tx> Json exchange(Tx &tx, const Credentials &keys, const Json &q
                  {"floor", nullptr},
                  {"confirmed", {{"received", ack}, {"floor", "none"}, {"results", serials}}}};
     auto budget = cursor(q.at("max_bytes"));
-    fit_batch(body, body.at("messages"), budget);
+    packed = fit_batch(body, body.at("messages"), budget);
     return body;
 }
 template <class Tx> Json close(Tx &tx, const Json &q)
@@ -247,7 +291,7 @@ template <class Tx> Json close(Tx &tx, const Json &q)
         for (auto &[c, bound] : s.bounds) {
             auto &lane = tx.lanes.at(c);
             require(lane.target == tx.node ? lane.received >= bound
-                                           : lane.sent >= bound && tx.results_complete(c, bound));
+                                           : lane.sent >= bound && storage([&] { return tx.results_complete(c, bound); }));
         }
     s.closed = true;
     return {
@@ -274,65 +318,82 @@ Response handle(Store &store, const Credentials &keys, Lookup lookup, const Requ
         require(req.encoding == "gzip" && req.accept_encoding == "gzip" &&
                     req.content_type == "application/json",
                 415, "encoding");
-        auto id = verify_access(req.authorization, lookup, store.now());
+        auto now = storage([&] { return store.now(); });
+        auto id = verify_access(req.authorization, lookup, now);
         require(uuid(req.key, true));
         auto bytes = inflate_one(req.body), digest = hash_bytes(bytes);
         auto q = parse_wire(bytes);
 
-        return store.transaction([&](auto &tx) -> Response {
-            auto peer = tx.wire_peer(id);
+        return transact(store, [&](auto &tx) -> Response {
+            auto peer = storage([&] { return tx.wire_peer(id); });
             require(!peer.empty(), 403, "ERR-403-189");
             auto key = std::pair{peer, req.key};
             auto &cache = tx.cache;
             auto old = cache.find(key);
-            if (old != cache.end() && old->second.expires > tx.now()) {
+            auto locked_at = storage([&] { return tx.now(); });
+            if (old != cache.end() && old->second.expires > locked_at) {
                 auto &entry = old->second;
                 require(entry.path == req.path && entry.digest == digest, 400, "ERR-400-182");
                 // Trust can change during the retention period.
                 auto recheck = [&](const Json &obj) {
                     if (obj.contains("messages"))
                         for (auto &m : array(obj, "messages"))
-                            keys.verify(
-                                m, [&](const auto &node, const auto &kid) { return tx.wire_cert(node, kid); });
+                            keys.verify(m, [&](const auto &node, const auto &kid) {
+                                return storage([&] { return tx.wire_cert(node, kid); });
+                            });
                 };
                 recheck(q);
+                auto replay = storage([&] {
+                    bool lane = req.path.find("/lanes/") != std::string::npos;
+                    require(entry.status == (req.path == root ? 201 : 200) && entry.body.at("v") == "0.4");
+                    Response res{entry.status, lane ? entry.compressed : gzip(entry.body.dump())};
+                    if (lane) {
+                        require(entry.wire_bytes > 0 && res.json() == entry.body &&
+                                res.body.size() <= static_cast<size_t>(cursor(q.at("max_bytes"))));
+                        res.wire_bytes.push_back(std::to_string(entry.wire_bytes));
+                    }
+                    return res;
+                });
                 recheck(entry.body);
-                return {entry.status, gzip(entry.body.dump())};
+                return replay;
             }
             require(q.at("v") == "0.4", 400, "ERR-400-180");
             Json body;
+            Response res{req.path == root ? 201 : 200, {}};
+            Serial charge = 0;
             if (req.path == root)
                 body = open(tx, q, peer);
             else {
                 auto &s = tx.session;
-                check_session(s, q, peer, tx.now());
+                check_session(s, q, peer, locked_at);
                 auto path = root + std::string("/") + s.id;
                 if (req.path == path + "/close")
                     body = close(tx, q);
                 else {
                     auto c = field(q, "channel");
                     require(req.path == path + "/lanes/" + c && c.find_first_of("/?#%") == std::string::npos);
-                    body = exchange(tx, keys, q);
-                    auto &count = s.counts.at(c);
-                    count.first += q.at("messages").size() + body.at("messages").size();
-                    count.second += req.body.size() + gzip(body.dump()).size();
+                    body = exchange(tx, keys, q, res.body);
+                    charge = req.body.size() + res.body.size();
+                    res.wire_bytes.push_back(std::to_string(charge));
+                    account(s.counts.at(c), q.at("messages").size() + body.at("messages").size(), charge);
                 }
             }
-            Response res{req.path == root ? 201 : 200, gzip(body.dump())};
+            if (!charge)
+                res.body = gzip(body.dump());
             cache.insert_or_assign(
                 key, CacheEntry{req.path, digest, res.status, std::move(body),
-                                std::max(tx.session.expires, tx.now() + 86400)});
+                                std::max(tx.session.expires, storage([&] { return tx.now(); }) + 86400), charge,
+                                charge ? res.body : std::string{}});
             return res;
         });
     } catch (const Error &e) {
         return problem(req, e.status, e.what());
     } catch (const Json::exception &) {
         return problem(req, 400, "ERR-400-183");
-    } catch (const std::out_of_range &) {
-        return problem(req, 400, "ERR-400-183");
-    } catch (const std::invalid_argument &) {
-        return problem(req, 400, "ERR-400-183");
-    } catch (const std::exception &) {
+    } catch (Refusal r) {
+        auto e = public_error(r);
+        return problem(req, e.status, e.what());
+    } catch (...) {
         return problem(req, 500, "exchange");
     }
 }
@@ -382,10 +443,10 @@ template <class Tx> void attach(Tx &tx, const std::string &peer, const Json &req
     tx.session = s;
 }
 template <class Tx>
-Json next_batch(Tx &tx, const Credentials &keys, const std::string &channel, size_t max_bytes = limit)
+Json next_batch(Tx &tx, const Credentials &keys, const std::string &channel, size_t max_bytes = limit) try
 {
     auto &s = tx.session;
-    require(!s.closed && tx.now() < s.expires);
+    require(!s.closed && storage([&] { return tx.now(); }) < s.expires);
     auto bound = s.bounds.at(channel);
     auto &l = tx.lanes.at(channel);
     bool up = l.source == tx.node;
@@ -402,15 +463,31 @@ Json next_batch(Tx &tx, const Credentials &keys, const std::string &channel, siz
                 {"results", up ? list() : tx.wire_pending(channel, l.batch)}}}};
     fit_batch(q, up ? q.at("messages") : q.at("confirm").at("results"), limit);
     return q;
+} catch (Refusal r) {
+    throw public_error(r);
+} catch (StorageFailure &) {
+    throw Error(500, "exchange");
 }
 template <class Tx>
 void apply_response(Tx &tx, const Credentials &keys, const Request &request, const Response &response)
 {
     require(response.status == 200 && response.content_type == "application/json");
-    auto q = parse_wire(inflate_one(request.body)), body = response.json();
+    auto bytes = inflate_one(request.body);
+    auto q = parse_wire(bytes), body = response.json();
+    auto charge = response.charge();
     auto c = field(q, "channel");
     auto &s = tx.session;
-    check_session(s, q, s.peer, tx.now());
+    require(uuid(request.key, true));
+    // The adapter locks (peer, key) and reads the durable marker on a fresh
+    // snapshot. Insertion rolls back with all other changes on any failure.
+    Json marker = {{"session", field(q, "session")}, {"channel", c}, {"path", request.path},
+                   {"digest", hash_bytes(bytes)}, {"response", body}, {"wire_bytes", charge}};
+    auto previous = storage([&] { return tx.mark_finished(s.peer, request.key, marker); });
+    if (previous) {
+        require(*previous == marker, 400, "ERR-400-182");
+        return;
+    }
+    check_session(s, q, s.peer, storage([&] { return tx.now(); }));
     require(request.path == root + std::string("/") + s.id + "/lanes/" + c);
     require(static_cast<Serial>(response.body.size()) <= cursor(q.at("max_bytes")));
     auto bound = s.bounds.at(c);
@@ -443,34 +520,25 @@ void apply_response(Tx &tx, const Credentials &keys, const Request &request, con
     }
     require(array(body, "accepted") == accepted && array(body, "parked") == parked);
     verify_batch(tx, keys, messages, c, l, bound);
-    if (!tx.mark_finished(request.key))
-        return;
     if (up) {
         for (auto &r : results)
-            tx.save_result(c, cursor(r.at("serial")), r);
+            storage([&] { tx.save_result(c, cursor(r.at("serial")), r); });
         if (n)
             l.sent = std::max(l.sent, n);
     } else {
         for (auto &k : numbers)
-            tx.ack_result(c, cursor(k));
+            storage([&] { tx.ack_result(c, cursor(k)); });
         for (auto &m : messages)
             accept_message(tx, c, m, bound);
     }
     auto &count = s.counts.at(c);
-    count.first += sent.size() + messages.size();
-    count.second += request.body.size() + response.body.size();
+    account(count, sent.size() + messages.size(), charge);
 }
 // The completion marker, outcomes, acknowledgements and totals commit together.
 template <class Store>
 void finish(Store &store, const Credentials &keys, const Request &request, const Response &response)
 {
-    try {
-        store.transaction([&](auto &tx) {
-            apply_response(tx, keys, request, response);
-        });
-    } catch (const Json::exception &) {
-        throw Error(400, "ERR-400-183");
-    }
+    transact(store, [&](auto &tx) { apply_response(tx, keys, request, response); });
 }
 inline Json closing(const Session &s, const std::string &result)
 {
