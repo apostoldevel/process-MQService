@@ -50,6 +50,10 @@ connection. The address comes from the helper settings and the login from
 `postgres.exchange.user` and `postgres.exchange.password`. Hub replies are deferred
 until commit. A busy worker rejects additional calls with HTTP 503. Storage errors
 outside the protocol's refusal list return HTTP 500 without database diagnostics.
+A stored reply is verified again before it is replayed. If any of its messages can no
+longer be verified, including a signing certificate that is no longer available, the
+hub returns HTTP 500 and the edge keeps the call until its session expires. A refused
+binding returns HTTP 403.
 
 ### Database contract
 

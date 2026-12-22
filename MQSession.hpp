@@ -471,7 +471,7 @@ Response handle(Store &store, const Credentials &keys, Lookup lookup, const Requ
                             });
                 };
                 recheck(q);
-                auto replay = storage([&] {
+                return storage([&] {
                     bool lane = req.path.find("/lanes/") != std::string::npos;
                     require(entry.status == (req.path == root ? 201 : 200) && entry.body.at("v") == "0.4");
                     check_cached_reply(req.path, q, entry.body, tx.node, peer);
@@ -484,10 +484,16 @@ Response handle(Store &store, const Credentials &keys, Lookup lookup, const Requ
                     } else {
                         require(entry.wire_bytes == 0 && entry.compressed.empty());
                     }
+                    // Only a refused binding is reported to the caller. Any other
+                    // failure to verify a stored message is a storage error.
+                    try {
+                        recheck(entry.body);
+                    } catch (Refusal r) {
+                        require(r == Refusal::forbidden);
+                        throw;
+                    }
                     return res;
                 });
-                recheck(entry.body);
-                return replay;
             }
             require(q.at("v") == "0.4", 400, "ERR-400-180");
             Json body;

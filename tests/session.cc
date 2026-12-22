@@ -59,7 +59,7 @@ std::string uid(int i)
 using Index = std::pair<std::string, Serial>;
 struct Probe {
     int accepts = 0;
-    std::string fail;
+    std::string fail, refuse;
     bool rollback_once = false;
     std::function<void(Json &)> alter, alter_open;
     void hit(const std::string &point) const
@@ -130,6 +130,8 @@ struct State {
     }
     std::string wire_cert(const std::string &peer, const std::string &kid) const
     {
+        if (probe->refuse == peer)
+            throw Refusal::forbidden;
         if (!certs.contains({peer, kid}))
             throw Refusal::protocol;
         return certs.at({peer, kid});
@@ -915,7 +917,9 @@ void sessions(std::string dir, const char *fixtures)
             auto intact = handle(damaged, hk, lookup, r);
             assert(intact.status == (r.path == root ? 201 : 200));
             auto &entry = damaged.cache.at({"edge", r.key});
+            auto original = entry;
             change(entry.body);
+            assert(entry.body != original.body);
             if (!entry.compressed.empty())
                 entry.compressed = gzip(entry.body.dump());
             State before = damaged;
@@ -925,6 +929,10 @@ void sessions(std::string dir, const char *fixtures)
                 ++leaked;
             }
             assert(damaged == before);
+            damaged.cache.at({"edge", r.key}) = original;
+            auto restored = handle(damaged, hk, lookup, r);
+            assert(restored.status == intact.status && restored.body == intact.body &&
+                   restored.wire_bytes == intact.wire_bytes);
         };
         for (auto key : {"session", "expires", "v_supported", "lanes"})
             corrupt(key, opening, [&](Json &v) { v.erase(key); });
@@ -942,6 +950,34 @@ void sessions(std::string dir, const char *fixtures)
                          "signature"})
             corrupt(key, pull, [&](Json &v) { v["messages"][0].erase(key); });
         corrupt("null signature", pull, [](Json &v) { v["messages"][0]["signature"] = nullptr; });
+        corrupt("message type", pull, [](Json &v) { v["messages"][0]["type"] = "changed"; });
+        corrupt("signature text", pull, [](Json &v) { v["messages"][0]["signature"] = "damaged"; });
+        auto seal = [&](const char *name, const char *key, std::function<void(std::string &)> change) {
+            corrupt(name, pull, [&](Json &v) {
+                auto &text = v["messages"][0]["signature"];
+                auto parts = parse_wire(text.get<std::string>());
+                auto value = field(parts, key);
+                change(value);
+                parts[key] = value;
+                text = parts.dump();
+            });
+        };
+        seal("signature bytes", "sig", [](std::string &v) { v[0] = v[0] == 'A' ? 'B' : 'A'; });
+        seal("signature length", "sig", [](std::string &v) { v.resize(v.size() - 4); });
+        seal("signature algorithm", "alg", [](std::string &v) { v = "other"; });
+        seal("signature key", "kid", [](std::string &v) { v.back() = v.back() == '0' ? '1' : '0'; });
+        {
+            // A refused binding is a decision of the storage, not damage.
+            Store refused;
+            static_cast<State &>(refused) = stored;
+            refused.probe = std::make_shared<Probe>();
+            refused.probe->refuse = "hub";
+            State before = refused;
+            problem_is(handle(refused, hk, lookup, pull), 403, "ERR-403-189");
+            assert(refused == before);
+            refused.probe->refuse.clear();
+            assert(handle(refused, hk, lookup, pull).status == 200);
+        }
         for (auto key : {"session", "result", "evidence", "evidence_pending"})
             corrupt(key, end, [&](Json &v) { v.erase(key); });
         corrupt("close result", end, [](Json &v) { v["result"] = "partial"; });
