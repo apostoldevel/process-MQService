@@ -6,6 +6,7 @@
 #include "apostol/application.hpp"
 #if defined(WITH_SSL) && defined(WITH_CURL)
 #include "MQHub.hpp"
+#include "MQEdge.hpp"
 #endif
 
 #include <fmt/format.h>
@@ -69,8 +70,9 @@ bool MQService::parse_mode(std::string_view s, Mode& out) noexcept
 
 void MQService::on_start(EventLoop& loop, Application& app)
 {
-    if (mq_role(app) != MQRole::disabled)
-        throw std::runtime_error("MQService: expected a command-only process");
+    const auto role = mq_role(app);
+    if (role == MQRole::hub)
+        throw std::runtime_error("MQService: hub requires worker registration");
     logger_ = &app.logger();
     loop_   = &loop;
 
@@ -156,9 +158,16 @@ void MQService::on_start(EventLoop& loop, Application& app)
             on_command(payload);
         });
 
-        logger_->notice("MQService started (mode={}, interval={}ms, database role '{}' from postgres.exchange) — "
-                        "skeleton: exchange session not implemented yet",
+        logger_->notice("MQService started (mode={}, interval={}ms, database role '{}' from postgres.exchange)",
                         mode_name(mode_), interval_.count(), own_role);
+#if defined(WITH_SSL) && defined(WITH_CURL)
+        if (role == MQRole::edge) {
+            const auto &cfg = *app.module_config("MQService");
+            edge_ = std::make_shared<mqservice::Edge>(app,cfg);
+            worker_ = std::make_shared<mqservice::WireWorker>(loop,exchange_address(app),
+                mqservice::field(cfg,"node"),mqservice::credentials(app,cfg));
+        }
+#endif
     } catch (...) {
         release_pool();
         throw;
@@ -200,6 +209,13 @@ void MQService::heartbeat(std::chrono::system_clock::time_point now)
 
     const bool tick_due = (mode_ == Mode::automatic && now >= next_tick_);
 
+#if defined(WITH_SSL) && defined(WITH_CURL)
+    if (worker_ && (worker_->busy() || now < retry_at_)) return;
+    if (active_) {
+        run_session();
+        return;
+    }
+#endif
     if (tick_due || sync_requested_) {
         sync_requested_ = false;
         run_session();
@@ -236,6 +252,9 @@ void MQService::release_pool() noexcept
 
 void MQService::on_stopping()
 {
+#if defined(WITH_SSL) && defined(WITH_CURL)
+    if (worker_) worker_->stop();
+#endif
     cancel_timer(pool_timer_);
     if (!own_pool_)
         return;
@@ -273,11 +292,19 @@ void MQService::on_stopping()
 
 bool MQService::busy() const
 {
+#if defined(WITH_SSL) && defined(WITH_CURL)
+    if (worker_ && worker_->busy()) return true;
+#endif
     return own_pool_ && own_pool_->outstanding() > 0;
 }
 
 void MQService::on_stop()
 {
+#if defined(WITH_SSL) && defined(WITH_CURL)
+    if (worker_) worker_->unregister();
+    worker_.reset();
+    edge_.reset();
+#endif
     // Whatever happens before it, the pool is destroyed here, while the loop
     // lives: after on_stop nothing of the framework stops a pool it did not open.
     try {
@@ -392,8 +419,7 @@ void MQService::apply_command(std::string_view payload)
             logger_->notice("MQService: sync requested (all channels)");
         else
             logger_->notice("MQService: sync requested (channel={})", channel);
-        // The channel scope is carried by the exchange step; the skeleton only
-        // records that a session was asked for.
+        // A session always covers the negotiated set of lanes.
         sync_requested_ = true;
     } else {
         logger_->warn("MQService: unknown mq_cmd '{}'", cmd);
@@ -402,17 +428,25 @@ void MQService::apply_command(std::string_view payload)
 
 // ─── run_session ─────────────────────────────────────────────────────────────
 //
-// Stub. The real session — collect a batch by channel with a priority filter,
-// one compressed HTTP round-trip, apply inbound through each class's `ingest`,
-// confirm watermarks moved by the RECEIVER on receipt — arrives with the mq
-// schema as a separate step. Nothing here touches the database: the
-// schema does not exist yet, and there is to be no raw DML at any point.
-//
-
 void MQService::run_session()
 {
-    logger_->debug("MQService: session tick (mode={}) — exchange not implemented yet, nothing to do",
-                   mode_name(mode_));
+#if defined(WITH_SSL) && defined(WITH_CURL)
+    if (!worker_) return;
+    active_ = worker_->submit([edge = edge_](auto &store, const auto &keys, auto stop) {
+        return edge->step(store,keys,stop);
+    },[this](mqservice::Response result) {
+        active_ = result.status != 204;
+        if (result.status == 202 || result.status == 204) {
+            failures_ = 0;
+            retry_at_ = {};
+        } else {
+            auto delay = std::chrono::seconds(1u << failures_);
+            failures_ = std::min(6u,failures_+1);
+            retry_at_ = std::chrono::system_clock::now() + delay;
+            logger_->warn("MQService: exchange incomplete, retry in {}s",delay.count());
+        }
+    });
+#endif
 }
 
 // ─── load_config ─────────────────────────────────────────────────────────────
