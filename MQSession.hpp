@@ -50,7 +50,6 @@ struct CacheEntry {
     std::string path, digest;
     int status;
     Json body;
-    Serial expires;
     Serial wire_bytes = 0;
     std::string compressed{};
 };
@@ -374,11 +373,10 @@ Response handle(Store &store, const Credentials &keys, Lookup lookup, const Requ
             // The digest covers the original bytes, including JSON whitespace.
             storage([&] { tx.wire_lock(peer, req.key, digest, q); });
             auto key = std::pair{peer, req.key};
-            auto &cache = tx.cache;
-            auto old = cache.find(key);
+            auto old = storage([&] { return tx.cached(key, digest); });
             auto locked_at = storage([&] { return tx.now(); });
-            if (old != cache.end() && old->second.expires > locked_at) {
-                auto &entry = old->second;
+            if (old) {
+                auto &entry = *old;
                 require(entry.path.starts_with(root) && entry.digest.size() == 64 &&
                         entry.digest.find_first_not_of("0123456789abcdef") == std::string::npos,
                         500, "exchange");
@@ -432,10 +430,11 @@ Response handle(Store &store, const Credentials &keys, Lookup lookup, const Requ
             }
             if (!charge)
                 res.body = gzip(body.dump());
-            cache.insert_or_assign(
-                key, CacheEntry{req.path, digest, res.status, std::move(body),
-                                std::max(tx.session.expires, storage([&] { return tx.now(); }) + 86400), charge,
-                                charge ? res.body : std::string{}});
+            storage([&] {
+                tx.persist(key, q, CacheEntry{req.path, digest, res.status, std::move(body), charge,
+                                              charge ? res.body : std::string{}},
+                           std::max(tx.session.expires, tx.now() + 86400));
+            });
             return res;
         });
     } catch (const Error &e) {

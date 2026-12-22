@@ -78,7 +78,20 @@ struct State {
     bool is_edge = false;
     Session session;
     std::map<std::string, Lane> lanes;
-    std::map<std::pair<std::string, std::string>, CacheEntry> cache;
+    using Call = std::pair<std::string, std::string>;
+    std::map<Call, CacheEntry> cache;
+    std::map<Call, Serial> expiry;
+    std::optional<CacheEntry> cached(const Call &key, const std::string &) const
+    {
+        if (cache.contains(key) && expiry.at(key) > now())
+            return cache.at(key);
+        return {};
+    }
+    void persist(const Call &key, const Json &, CacheEntry entry, Serial until)
+    {
+        cache.insert_or_assign(key, std::move(entry));
+        expiry[key] = until;
+    }
     std::map<std::pair<std::string, std::string>, std::string> certs;
     std::map<Index, Json> messages, first, results, pending;
     std::map<std::pair<std::string, std::string>, Json> finished;
@@ -746,7 +759,8 @@ void sessions(std::string dir, const char *fixtures)
     Store expired;
     static_cast<State &>(expired) = prior;
     expired.probe = std::make_shared<Probe>();
-    expired.cache[{"edge", send.key}] = {root, "old", 201, {}, expired.now(), 0, {}};
+    expired.cache[{"edge", send.key}] = {root, "old", 201, {}, 0, {}};
+    expired.expiry[{"edge", send.key}] = expired.now();
     expired.probe->rollback_once = true;
     auto replace = [&] { return handle(expired, hk, lookup, send); };
     auto waiter = std::async(std::launch::async, replace);
