@@ -102,10 +102,8 @@ template <class Tx> Lane &session_lane(Tx &tx, const std::string &channel)
     require(tx.lanes.contains(channel), 500, "exchange");
     return tx.lanes.at(channel);
 }
-inline void check_result(const Json &result, const Json &m)
+inline void check_result_state(const Json &result)
 {
-    require(cursor(result.at("serial")) == cursor(m.at("serial")) &&
-            result.at("operation_id") == m.at("payload").value("operation_id", Json(nullptr)));
     auto state = field(result, "state");
     if (state == "applied")
         require(result.at("code") == nullptr && result.at("detail") == nullptr);
@@ -114,6 +112,12 @@ inline void check_result(const Json &result, const Json &m)
         field(result, "code");
         field(result, "detail");
     }
+}
+inline void check_result(const Json &result, const Json &m)
+{
+    require(cursor(result.at("serial")) == cursor(m.at("serial")) &&
+            result.at("operation_id") == m.at("payload").value("operation_id", Json(nullptr)));
+    check_result_state(result);
 }
 template <class Tx>
 void verify_batch(Tx &tx, const Credentials &keys, const Json &messages, const std::string &channel,
@@ -492,6 +496,17 @@ Json next_batch(Tx &tx, const Credentials &keys, const std::string &channel, siz
                 {"results", up ? list() : storage([&] {
                     auto pending = tx.wire_pending(channel, l.batch);
                     require(pending.is_array() && pending.size() <= l.batch);
+                    Serial last = 0;
+                    for (const auto &result : pending) {
+                        auto n = cursor(result.at("serial"));
+                        require(n > last && n <= bound);
+                        check_result_state(result);
+                        if (result.at("operation_id").is_null())
+                            require(result.at("state") == "parked");
+                        else
+                            require(uuid(field(result, "operation_id")));
+                        last = n;
+                    }
                     return pending;
                 })}}}};
     fit_batch(q, up ? q.at("messages") : q.at("confirm").at("results"), limit);

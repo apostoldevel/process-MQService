@@ -589,6 +589,55 @@ void sessions(std::string dir, const char *fixtures)
     rollback(edge, ek, pull, reply, "commit");
     finish(edge, ek, pull, reply);
     assert(edge.lanes.at("down").received == 1 && edge.pending.size() == 1 && !hub.lanes.at("down").sent);
+    {
+        State restored = edge;
+        restored.session.bounds.at("down") = 3;
+        restored.lanes.at("down").batch = 3;
+        auto &first = restored.pending.at({"down", 1});
+        auto &last = restored.pending[{"down", 3}] = first;
+        last["serial"] = 3;
+        last["operation_id"] = uid(3);
+        auto q = next_batch(restored, ek, "down");
+        assert(q.at("confirm").at("results") == Json::array({first, last}));
+        int leaked = 0;
+        auto invalid = [&](const char *name, Json result) {
+            State damaged = restored;
+            damaged.pending.at({"down", 3}) = result;
+            State before = damaged;
+            try {
+                next_batch(damaged, ek, "down");
+                std::cerr << "unexpected batch: " << name << "\n";
+                ++leaked;
+            } catch (const Error &e) {
+                assert(e.status == 500 && std::string(e.what()) == "exchange");
+            }
+            assert(damaged == before);
+        };
+        for (auto name : {"serial", "operation_id", "state", "code", "detail"}) {
+            auto missing = last;
+            missing.erase(name);
+            invalid(name, missing);
+        }
+        auto bad = last;
+        bad["code"] = "unexpected";
+        invalid("applied with code", bad);
+        bad["state"] = "conflict";
+        invalid("conflict without detail", bad);
+        for (int n : {0, 1, 4}) {
+            bad = last;
+            bad["serial"] = n;
+            invalid("serial out of order or range", bad);
+        }
+        bad = last;
+        bad["operation_id"] = nullptr;
+        invalid("applied without operation", bad);
+        bad["operation_id"] = "invalid";
+        invalid("invalid operation", bad);
+        assert(!leaked);
+        last.update(Json{{"operation_id", nullptr}, {"state", "parked"},
+                         {"code", "unknown"}, {"detail", "Unknown type"}});
+        assert(next_batch(restored, ek, "down").at("confirm").at("results").back() == last);
+    }
     auto ack = lane("down", next_batch(edge, ek, "down"));
     for (auto name : {"serial", "payload"}) {
         Store damaged;
